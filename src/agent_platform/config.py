@@ -7,6 +7,16 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
+    studio_llm_base_url: str = "https://openrouter.ai/api/v1"
+    studio_llm_api_key: SecretStr = SecretStr("")
+    studio_llm_model: str = "openrouter/free"
+    embedding_base_url: str = "https://api.openai.com/v1"
+    embedding_api_key: SecretStr = SecretStr("")
+    embedding_model: str = ""
+    qdrant_url: str = "http://127.0.0.1:6333"
+    qdrant_api_key: SecretStr = SecretStr("")
+    qdrant_collection: str = "platform_knowledge"
+    memory_base_url: str = "http://127.0.0.1:8002"
     app_env: str = "local"
     app_name: str = "Agent Platform API"
     platform_demo_api_key: SecretStr = SecretStr("")

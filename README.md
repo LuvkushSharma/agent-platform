@@ -78,3 +78,23 @@ python -m pytest
 2. Add a console that creates and edits workflow drafts through this API.
 3. Add safe workflow activation and execution APIs, then schedules backed by Temporal.
 4. Add agent definitions, tool gateway, memory and knowledge integrations, and run traces.
+
+## Local studio integrations
+
+The studio can generate a workflow plan through an OpenAI-compatible chat endpoint and index/search UTF-8 text or Markdown with an OpenAI-compatible embeddings endpoint and Qdrant. Configure these optional values in `.env`:
+
+```dotenv
+STUDIO_LLM_BASE_URL=https://openrouter.ai/api/v1
+STUDIO_LLM_API_KEY=
+STUDIO_LLM_MODEL=openrouter/free
+EMBEDDING_BASE_URL=https://api.openai.com/v1
+EMBEDDING_API_KEY=
+EMBEDDING_MODEL=
+QDRANT_URL=http://127.0.0.1:6333
+QDRANT_API_KEY=
+QDRANT_COLLECTION=platform_knowledge
+```
+
+Chat planning and knowledge indexing return a clear configuration error until their providers are set up. Uploaded document text and chunk text are stored as Qdrant payloads; the local SQLite catalog keeps source details for the document tab. Run output and schedules use Temporal.
+
+The executable graph runtime currently supports a manual trigger, `transform` values, nested `condition` groups with `AND`/`OR`, and an end node. Python/Node code, HTTP, and LLM blocks can be saved and configured in the editor; the worker rejects them until their isolated or provider backed activity adapters exist. The code editor never runs customer code inside the API or Temporal worker.

@@ -39,3 +39,6 @@ app.include_router(workflows_router)
 @app.get("/health", tags=["operations"])
 async def health():
     return {"status": "ok"}
+
+from agent_platform.api.studio import router as studio_router
+app.include_router(studio_router)
