@@ -75,9 +75,9 @@ python -m pytest
 ## Next implementation slices
 
 1. Replace the local demo key with real user and tenant authentication.
-2. Add a console that creates and edits workflow drafts through this API.
-3. Add safe workflow activation and execution APIs, then schedules backed by Temporal.
-4. Add agent definitions, tool gateway, memory and knowledge integrations, and run traces.
+2. Add a real agent runtime, tool gateway, and agent run traces; agent profiles are editable, but do not execute yet.
+3. Expand workflow actions and execution policies beyond the current local graph runtime.
+4. Add knowledge ingestion status and production-grade provider/secret management.
 
 ## Local studio integrations
 
@@ -93,8 +93,21 @@ EMBEDDING_MODEL=
 QDRANT_URL=http://127.0.0.1:6333
 QDRANT_API_KEY=
 QDRANT_COLLECTION=platform_knowledge
+MEMORY_BASE_URL=http://127.0.0.1:8002
+MEMORY_API_KEY=
+MEMORY_WORKER_METRICS_URL=http://127.0.0.1:8003/metrics
 ```
 
 Chat planning and knowledge indexing return a clear configuration error until their providers are set up. Uploaded document text and chunk text are stored as Qdrant payloads; the local SQLite catalog keeps source details for the document tab. Run output and schedules use Temporal.
 
 The executable graph runtime currently supports a manual trigger, `transform` values, nested `condition` groups with `AND`/`OR`, and an end node. Python/Node code, HTTP, and LLM blocks can be saved and configured in the editor; the worker rejects them until their isolated or provider backed activity adapters exist. The code editor never runs customer code inside the API or Temporal worker.
+
+### Agentic Memory console integration
+
+The console's Memory page calls the Agentic Memory service through this API. Keep its tenant API key in this backend's `.env`; do not put it in the browser. From the `agentic-memory` repository, provision one for the local `demo` tenant and copy the one-time value into `MEMORY_API_KEY`:
+
+```bash
+python -m agentic_memory.admin create-api-key --tenant-id demo --name "Agent Platform local integration"
+```
+
+Run the Agentic Memory API on port `8002` and its extraction worker in a separate terminal. The worker's scrape endpoint uses port `8003` by default so it does not collide with the platform API on `8001`.

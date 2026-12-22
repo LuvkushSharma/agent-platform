@@ -2,10 +2,11 @@
 import json
 import sqlite3
 import uuid
+import asyncio
 from pathlib import Path
 from typing import Literal
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from agent_platform.api.auth import require_demo_tenant
 from agent_platform.api.workflows import _forward, WorkflowCreate
@@ -49,6 +50,33 @@ def create_resource(kind: Literal['agents', 'tickets', 'integrations'], body: Re
     if any(word in key.lower() for key in body.config for word in ('secret', 'password', 'api_key', 'token')):
         raise HTTPException(422, 'Store credential references, never secret values')
     return persist(kind, tenant, body.model_dump())
+
+
+@router.put('/resources/agents/{resource_id}')
+def update_agent(resource_id: str, body: Resource, tenant: str = Depends(require_demo_tenant)):
+    if any(word in key.lower() for key in body.config for word in ('secret', 'password', 'api_key', 'token')):
+        raise HTTPException(422, 'Store credential references, never secret values')
+    item = {'id': resource_id, **body.model_dump()}
+    with database() as db:
+        result = db.execute(
+            'UPDATE resources SET body=? WHERE id=? AND tenant=? AND kind=?',
+            (json.dumps(item), resource_id, tenant, 'agents'),
+        )
+        if result.rowcount == 0:
+            raise HTTPException(404, 'Agent profile not found')
+    return item
+
+
+@router.delete('/resources/agents/{resource_id}', status_code=204)
+def delete_agent(resource_id: str, tenant: str = Depends(require_demo_tenant)):
+    with database() as db:
+        result = db.execute(
+            'DELETE FROM resources WHERE id=? AND tenant=? AND kind=?',
+            (resource_id, tenant, 'agents'),
+        )
+        if result.rowcount == 0:
+            raise HTTPException(404, 'Agent profile not found')
+    return Response(status_code=204)
 
 @router.get('/actions')
 def actions(tenant: str = Depends(require_demo_tenant)):
@@ -118,9 +146,92 @@ async def search(body: Search, tenant: str = Depends(require_demo_tenant)):
         return result['result']['points']
     except (httpx.HTTPError, ValueError, KeyError) as exc: raise HTTPException(502, 'Knowledge search failed. Check the vector store and embedding provider.') from exc
 
+async def _service_reachable(url: str) -> bool:
+    try:
+        async with httpx.AsyncClient(timeout=2) as client:
+            response = await client.get(url)
+            return response.is_success
+    except httpx.HTTPError:
+        return False
+
+
 @router.get('/connections')
-def connections(tenant: str = Depends(require_demo_tenant)):
-    return {'planner_configured': bool(settings.studio_llm_api_key.get_secret_value()), 'embeddings_configured':bool(settings.embedding_api_key.get_secret_value()), 'qdrant_url':settings.qdrant_url, 'memory_url':settings.memory_base_url}
+async def connections(tenant: str = Depends(require_demo_tenant)):
+    workflow, memory, worker, qdrant = await asyncio.gather(
+        _service_reachable(settings.workflow_management_base_url.rstrip('/') + '/health'),
+        _service_reachable(settings.memory_base_url.rstrip('/') + '/ready'),
+        _service_reachable(settings.memory_worker_metrics_url),
+        _service_reachable(settings.qdrant_url.rstrip('/') + '/'),
+    )
+    return {
+        'planner_configured': bool(settings.studio_llm_api_key.get_secret_value()),
+        'planner_model': settings.studio_llm_model if settings.studio_llm_api_key.get_secret_value() else None,
+        'embeddings_configured': bool(settings.embedding_api_key.get_secret_value() and settings.embedding_model),
+        'embedding_model': settings.embedding_model or None,
+        'qdrant_url': settings.qdrant_url,
+        'qdrant_reachable': qdrant,
+        'workflow_reachable': workflow,
+        'memory_url': settings.memory_base_url,
+        'memory_reachable': memory,
+        'memory_worker_reachable': worker,
+        'memory_key_configured': bool(settings.memory_api_key.get_secret_value()),
+        'tenant_id': tenant,
+    }
+
+
+async def _memory_call(method: str, path: str, *, params: dict | None = None, body: dict | None = None):
+    key = settings.memory_api_key.get_secret_value()
+    if not key:
+        raise HTTPException(503, 'Memory service key is not configured in the platform environment')
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.request(
+                method,
+                settings.memory_base_url.rstrip('/') + path,
+                headers={'Authorization': f'Bearer {key}'},
+                params=params,
+                json=body,
+            )
+        if response.status_code == 204:
+            return Response(status_code=204)
+        if not response.is_success:
+            raise HTTPException(response.status_code, 'Memory service request failed; check its status in Settings')
+        return response.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, 'Memory service is not reachable; check its status in Settings') from exc
+
+
+@router.post('/memory/episodes', status_code=202)
+async def memory_episode(body: dict, tenant: str = Depends(require_demo_tenant)):
+    return await _memory_call('POST', '/v1/episodes', body=body)
+
+
+@router.get('/memory/operations')
+async def memory_operations(limit: int = 20, tenant: str = Depends(require_demo_tenant)):
+    return await _memory_call('GET', '/v1/operations', params={'limit': min(max(limit, 1), 100)})
+
+
+@router.get('/memory/operations/{operation_id}')
+async def memory_operation(operation_id: str, tenant: str = Depends(require_demo_tenant)):
+    return await _memory_call('GET', f'/v1/operations/{operation_id}')
+
+
+@router.post('/memory/search')
+async def memory_search(body: dict, tenant: str = Depends(require_demo_tenant)):
+    return await _memory_call('POST', '/v1/memories/search', body=body)
+
+
+@router.post('/memory/memories', status_code=201)
+async def memory_create(body: dict, tenant: str = Depends(require_demo_tenant)):
+    return await _memory_call('POST', '/v1/memories', body=body)
+
+
+@router.delete('/memory/memories/{memory_id}', status_code=204)
+async def memory_delete(memory_id: str, user_id: str | None = None, agent_id: str | None = None, session_id: str | None = None, tenant: str = Depends(require_demo_tenant)):
+    return await _memory_call(
+        'DELETE', f'/v1/memories/{memory_id}',
+        params={key: value for key, value in {'user_id': user_id, 'agent_id': agent_id, 'session_id': session_id}.items() if value},
+    )
 
 @router.api_route('/workflows/{workflow_id}/runs', methods=['GET', 'POST'])
 async def run_proxy(workflow_id: str, request: Request, tenant: str = Depends(require_demo_tenant)):
