@@ -64,13 +64,13 @@ async def plan(body: PlanRequest, tenant: str = Depends(require_demo_tenant)):
     schema = WorkflowCreate.model_json_schema()
     async with httpx.AsyncClient(timeout=60) as client:
         try:
-            response = await client.post(settings.studio_llm_base_url.rstrip('/')+'/chat/completions', headers={'Authorization': 'Bearer '+settings.studio_llm_api_key.get_secret_value()}, json={'model': settings.studio_llm_model, 'response_format': {'type':'json_object'}, 'messages': [{'role':'system','content': 'Design a workflow from this catalog: '+json.dumps(CATALOG)+'. Return JSON with workflow (matching '+json.dumps(schema)+'), missing_actions (array of strings), explanation (string). Use only available action IDs. If a needed action is unavailable, list it in missing_actions and explain the incomplete plan. Never invent executable actions. Conditions have config {operator: AND|OR, rules:[{field,operator:equals,value}]} and true/false source_handle edges.'}, {'role':'user','content':body.prompt}]})
+            response = await client.post(settings.studio_llm_base_url.rstrip('/')+'/chat/completions', headers={'Authorization': 'Bearer '+settings.studio_llm_api_key.get_secret_value()}, json={'model': settings.studio_llm_model, 'response_format': {'type':'json_object'}, 'messages': [{'role':'system','content': 'Design a workflow from this catalog: '+json.dumps(CATALOG)+'. Return JSON with workflow (matching '+json.dumps(schema)+'), missing_actions (array of strings), questions (array of concise clarification questions), explanation (brief decision summary, not hidden chain of thought). Ask questions when trigger, required inputs, recipient, or branch behavior is unclear. Use only available action IDs. If a needed action is unavailable, list it in missing_actions and explain the incomplete plan. Never invent executable actions. Conditions have config {operator: AND|OR, rules:[{field,operator:equals,value}]} and true/false source_handle edges.'}, {'role':'user','content':body.prompt}]})
             response.raise_for_status()
             result = json.loads(response.json()['choices'][0]['message']['content'])
             parsed = WorkflowCreate.model_validate(result['workflow'])
             available = {a['id'] for a in CATALOG if a['available']}
             if any(n.get('type') not in available for n in parsed.definition.nodes): raise ValueError('Unknown action')
-            return {'workflow': parsed.model_dump(), 'missing_actions': [str(x)[:200] for x in result.get('missing_actions', [])][:20], 'explanation': str(result.get('explanation', ''))[:5000]}
+            return {'workflow': parsed.model_dump(), 'missing_actions': [str(x)[:200] for x in result.get('missing_actions', [])][:20], 'questions': [str(x)[:500] for x in result.get('questions', [])][:10], 'explanation': str(result.get('explanation', ''))[:5000]}
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
             raise HTTPException(502, 'The planner could not return a valid workflow. Check provider configuration and retry.') from exc
 
@@ -122,9 +122,11 @@ async def search(body: Search, tenant: str = Depends(require_demo_tenant)):
 def connections(tenant: str = Depends(require_demo_tenant)):
     return {'planner_configured': bool(settings.studio_llm_api_key.get_secret_value()), 'embeddings_configured':bool(settings.embedding_api_key.get_secret_value()), 'qdrant_url':settings.qdrant_url, 'memory_url':settings.memory_base_url}
 
-@router.api_route('/workflows/{workflow_id}/runs', methods=['POST'])
+@router.api_route('/workflows/{workflow_id}/runs', methods=['GET', 'POST'])
 async def run_proxy(workflow_id: str, request: Request, tenant: str = Depends(require_demo_tenant)):
-    return await _forward(request, 'POST', f'/internal/v1/workflows/{workflow_id}/runs', tenant, json=await request.json())
+    if request.method == 'POST':
+        return await _forward(request, 'POST', f'/internal/v1/workflows/{workflow_id}/runs', tenant, json=await request.json())
+    return await _forward(request, 'GET', f'/internal/v1/workflows/{workflow_id}/runs', tenant)
 
 @router.get('/workflows/{workflow_id}/runs/{run_id}')
 async def run_get(workflow_id: str, run_id: str, request: Request, tenant: str = Depends(require_demo_tenant)):
