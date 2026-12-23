@@ -179,7 +179,7 @@ async def connections(tenant: str = Depends(require_demo_tenant)):
     }
 
 
-async def _memory_call(method: str, path: str, *, params: dict | None = None, body: dict | None = None):
+async def _memory_call(method: str, path: str, *, tenant: str, params: dict | None = None, body: dict | None = None):
     key = settings.memory_api_key.get_secret_value()
     if not key:
         raise HTTPException(503, 'Memory service key is not configured in the platform environment')
@@ -188,7 +188,11 @@ async def _memory_call(method: str, path: str, *, params: dict | None = None, bo
             response = await client.request(
                 method,
                 settings.memory_base_url.rstrip('/') + path,
-                headers={'Authorization': f'Bearer {key}'},
+                headers={
+                    'Authorization': f'Bearer {key}',
+                    **({'X-Memory-Gateway-Key': settings.memory_gateway_key.get_secret_value(), 'X-Tenant-ID': tenant}
+                       if settings.memory_gateway_key.get_secret_value() else {}),
+                },
                 params=params,
                 json=body,
             )
@@ -203,38 +207,38 @@ async def _memory_call(method: str, path: str, *, params: dict | None = None, bo
 
 @router.post('/memory/episodes', status_code=202)
 async def memory_episode(body: dict, tenant: str = Depends(require_demo_tenant)):
-    return await _memory_call('POST', '/v1/episodes', body=body)
+    return await _memory_call('POST', '/v1/episodes', tenant=tenant, body=body)
 
 
 @router.get('/memory/episodes/{episode_id}')
 async def memory_episode_detail(episode_id: str, tenant: str = Depends(require_demo_tenant)):
-    return await _memory_call('GET', f'/v1/episodes/{episode_id}')
+    return await _memory_call('GET', f'/v1/episodes/{episode_id}', tenant=tenant)
 
 
 @router.get('/memory/operations')
 async def memory_operations(limit: int = 20, tenant: str = Depends(require_demo_tenant)):
-    return await _memory_call('GET', '/v1/operations', params={'limit': min(max(limit, 1), 100)})
+    return await _memory_call('GET', '/v1/operations', tenant=tenant, params={'limit': min(max(limit, 1), 100)})
 
 
 @router.get('/memory/operations/{operation_id}')
 async def memory_operation(operation_id: str, tenant: str = Depends(require_demo_tenant)):
-    return await _memory_call('GET', f'/v1/operations/{operation_id}')
+    return await _memory_call('GET', f'/v1/operations/{operation_id}', tenant=tenant)
 
 
 @router.post('/memory/search')
 async def memory_search(body: dict, tenant: str = Depends(require_demo_tenant)):
-    return await _memory_call('POST', '/v1/memories/search', body=body)
+    return await _memory_call('POST', '/v1/memories/search', tenant=tenant, body=body)
 
 
 @router.post('/memory/memories', status_code=201)
 async def memory_create(body: dict, tenant: str = Depends(require_demo_tenant)):
-    return await _memory_call('POST', '/v1/memories', body=body)
+    return await _memory_call('POST', '/v1/memories', tenant=tenant, body=body)
 
 
 @router.delete('/memory/memories/{memory_id}', status_code=204)
 async def memory_delete(memory_id: str, user_id: str | None = None, agent_id: str | None = None, session_id: str | None = None, tenant: str = Depends(require_demo_tenant)):
     return await _memory_call(
-        'DELETE', f'/v1/memories/{memory_id}',
+        'DELETE', f'/v1/memories/{memory_id}', tenant=tenant,
         params={key: value for key, value in {'user_id': user_id, 'agent_id': agent_id, 'session_id': session_id}.items() if value},
     )
 

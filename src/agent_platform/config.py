@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     qdrant_collection: str = "platform_knowledge"
     memory_base_url: str = "http://127.0.0.1:8002"
     memory_api_key: SecretStr = SecretStr("")
+    memory_gateway_key: SecretStr = SecretStr("")
     memory_worker_metrics_url: str = "http://127.0.0.1:8003/metrics"
     app_env: str = "local"
     app_name: str = "Agent Platform API"

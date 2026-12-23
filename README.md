@@ -130,4 +130,6 @@ The console's Memory page calls the Agentic Memory service through this API. Kee
 python -m agentic_memory.admin create-api-key --tenant-id demo --name "Agent Platform local integration"
 ```
 
+When multiple local accounts are enabled, set the same long random `MEMORY_GATEWAY_KEY` in this service and Agentic Memory. The platform forwards the tenant claim from each signed session in `X-Tenant-ID`; the private gateway credential authenticates that routing. If it is unset, the memory API key's original single-tenant scope remains in effect.
+
 Run the Agentic Memory API on port `8002` and its extraction worker in a separate terminal. The worker's scrape endpoint uses port `8003` by default so it does not collide with the platform API on `8001`.
