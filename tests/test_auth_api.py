@@ -1,0 +1,55 @@
+"""Local sign-in and bearer-session contract tests."""
+
+from fastapi.testclient import TestClient
+from fastapi import HTTPException
+from pydantic import SecretStr
+import pytest
+
+from agent_platform.api.auth import issue_session, verify_session
+from agent_platform.config import settings
+from agent_platform.main import app
+
+
+def configure_login(monkeypatch):
+    monkeypatch.setattr(settings, "app_env", "local")
+    monkeypatch.setattr(settings, "platform_local_email", "dev@example.local")
+    monkeypatch.setattr(settings, "platform_local_password", SecretStr("correct horse battery staple"))
+    monkeypatch.setattr(settings, "platform_session_signing_key", SecretStr("s" * 48))
+    monkeypatch.setattr(settings, "platform_session_ttl_seconds", 3600)
+    monkeypatch.setattr(settings, "platform_demo_tenant_id", "workspace-one")
+
+
+def test_login_issues_bearer_and_me_returns_server_tenant(monkeypatch):
+    configure_login(monkeypatch)
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/auth/login",
+            json={"email": "DEV@example.local", "password": "correct horse battery staple"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["token_type"] == "bearer"
+        assert data["expires_in"] == 3600
+        assert data["user"] == {"email": "dev@example.local", "tenant_id": "workspace-one"}
+        me = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {data['access_token']}"})
+    assert me.status_code == 200
+    assert me.json() == {"email": "dev@example.local", "tenant_id": "workspace-one"}
+
+
+def test_login_rejects_wrong_password(monkeypatch):
+    configure_login(monkeypatch)
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/auth/login",
+            json={"email": "dev@example.local", "password": "wrong"},
+        )
+    assert response.status_code == 401
+
+
+def test_signed_session_rejects_expired_token(monkeypatch):
+    configure_login(monkeypatch)
+    monkeypatch.setattr(settings, "platform_session_ttl_seconds", 60)
+    token = issue_session("dev@example.local", "workspace-one", now=100)
+    with pytest.raises(HTTPException) as error:
+        verify_session(token, now=161)
+    assert error.value.status_code == 401

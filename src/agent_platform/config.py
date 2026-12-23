@@ -23,6 +23,10 @@ class Settings(BaseSettings):
     app_name: str = "Agent Platform API"
     platform_demo_api_key: SecretStr = SecretStr("")
     platform_demo_tenant_id: str = "demo"
+    platform_local_email: str = ""
+    platform_local_password: SecretStr = SecretStr("")
+    platform_session_signing_key: SecretStr = SecretStr("")
+    platform_session_ttl_seconds: int = 43200
     workflow_management_base_url: str = "http://127.0.0.1:8000"
     workflow_management_service_token: SecretStr = SecretStr("")
     workflow_management_timeout_seconds: float = 5.0

@@ -15,7 +15,7 @@ flowchart LR
   Worker[Temporal worker] -. polls task queue .-> T
 ```
 
-The browser uses the platform API. The internal workflow token stays in the backend environment. For now the platform accepts one local demo key mapped to one demo tenant; this is only suitable for local development.
+The browser uses the platform API. Internal service credentials stay in the backend environment. Local development supports one environment-configured email/password account and issues a short-lived signed bearer session for the demo tenant. This is not production identity or multi-user account management.
 
 ## Start locally
 
@@ -39,13 +39,19 @@ python -m pip install -e '.[dev]'
 cp .env.example .env
 ```
 
-Edit `.env`: set `PLATFORM_DEMO_API_KEY` to any local-only string and set `WORKFLOW_MANAGEMENT_SERVICE_TOKEN` to the **same** value as the workflow service's token. Then run:
+Edit `.env`: set `PLATFORM_LOCAL_EMAIL`, `PLATFORM_LOCAL_PASSWORD`, and a long random `PLATFORM_SESSION_SIGNING_KEY`. Set `WORKFLOW_MANAGEMENT_SERVICE_TOKEN` to the same value as the workflow service's token. Then run:
 
 ```bash
 python -m uvicorn agent_platform.main:app --reload --port 8001
 ```
 
-Open `http://127.0.0.1:8001/docs`. The platform API requires `Authorization: Bearer <PLATFORM_DEMO_API_KEY>`.
+Open `http://127.0.0.1:8001/docs`. Sign in through `POST /api/v1/auth/login`; use its returned `access_token` as the bearer credential on platform API calls. Sessions expire after `PLATFORM_SESSION_TTL_SECONDS` (12 hours by default).
+
+```json
+{"email":"developer@example.local","password":"your-local-password"}
+```
+
+The old `PLATFORM_DEMO_API_KEY` remains accepted temporarily for local compatibility. Remove it after the console switches to email/password sign-in.
 
 ## First workflow calls
 
