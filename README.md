@@ -108,6 +108,20 @@ Chat planning and knowledge indexing return a clear configuration error until th
 
 The executable graph runtime currently supports a manual trigger, `transform` values, nested `condition` groups with `AND`/`OR`, and an end node. Python/Node code, HTTP, and LLM blocks can be saved and configured in the editor; the worker rejects them until their isolated or provider backed activity adapters exist. The code editor never runs customer code inside the API or Temporal worker.
 
+## Agent profiles and handoffs
+
+Agent profiles are drafts until activated. The agent runtime uses the configured `STUDIO_LLM_BASE_URL`, `STUDIO_LLM_API_KEY`, and `STUDIO_LLM_MODEL`; model credentials stay on the server. An active agent may ask another active profile to handle a focused subtask through the `delegate_to_agent` tool. Calls are tenant-scoped, limited to four levels and eight handoffs per run, and cycles are rejected. Completed runs and per-agent handoff steps are stored in the local studio database.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/api/v1/agents/{agent_id}/activate` | Make a profile runnable and available for delegation |
+| `POST` | `/api/v1/agents/{agent_id}/archive` | Stop new runs and handoffs |
+| `POST` | `/api/v1/agents/{agent_id}/runs` | Run an active agent with `{"message":"..."}` |
+| `GET` | `/api/v1/agents/{agent_id}/runs` | List saved runs and their delegation trace |
+| `GET` | `/api/v1/agents/{agent_id}/runs/{run_id}` | Read one saved run |
+
+Run an agent only after configuring the server-side model key and activating its profile. This local runtime currently supports text responses and agent-to-agent handoffs; external tools, streaming and durable Temporal agent sessions remain separate implementation slices.
+
 ### Agentic Memory console integration
 
 The console's Memory page calls the Agentic Memory service through this API. Keep its tenant API key in this backend's `.env`; do not put it in the browser. From the `agentic-memory` repository, provision one for the local `demo` tenant and copy the one-time value into `MEMORY_API_KEY`:

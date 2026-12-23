@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from agent_platform.api.workflows import router as workflows_router
 from agent_platform.api.auth import router as auth_router
+from agent_platform.api.agents import router as agents_router
 from agent_platform.config import settings
 
 
@@ -36,6 +37,7 @@ if settings.app_env == "local":
     )
 app.include_router(workflows_router)
 app.include_router(auth_router)
+app.include_router(agents_router)
 
 
 @app.get("/health", tags=["operations"])
