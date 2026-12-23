@@ -53,3 +53,34 @@ def test_signed_session_rejects_expired_token(monkeypatch):
     with pytest.raises(HTTPException) as error:
         verify_session(token, now=161)
     assert error.value.status_code == 401
+
+
+def test_signup_creates_persistent_account_and_private_tenant(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    configure_login(monkeypatch)
+    with TestClient(app) as client:
+        response = client.post("/api/v1/auth/signup", json={"email": "New@Example.local", "password": "a-long-local-password"})
+        assert response.status_code == 201
+        data = response.json()
+        assert data["user"]["email"] == "new@example.local"
+        assert data["user"]["tenant_id"] != "workspace-one"
+        assert data["access_token"]
+        db = __import__("sqlite3").connect(".local/studio.db")
+        saved = db.execute("SELECT password_hash FROM local_accounts WHERE email=?", ("new@example.local",)).fetchone()[0]
+        assert "a-long-local-password" not in saved
+        login = client.post("/api/v1/auth/login", json={"email": "new@example.local", "password": "a-long-local-password"})
+        assert login.status_code == 200
+        me = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {login.json()['access_token']}"})
+        assert me.json() == data["user"]
+
+
+def test_signup_rejects_duplicate_email_and_short_password(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    configure_login(monkeypatch)
+    with TestClient(app) as client:
+        first = client.post("/api/v1/auth/signup", json={"email": "same@example.local", "password": "a-long-local-password"})
+        duplicate = client.post("/api/v1/auth/signup", json={"email": "SAME@example.local", "password": "a-long-local-password"})
+        short = client.post("/api/v1/auth/signup", json={"email": "short@example.local", "password": "tiny"})
+    assert first.status_code == 201
+    assert duplicate.status_code == 409
+    assert short.status_code == 422

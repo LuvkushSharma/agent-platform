@@ -39,16 +39,16 @@ python -m pip install -e '.[dev]'
 cp .env.example .env
 ```
 
-Edit `.env`: set `PLATFORM_LOCAL_EMAIL`, `PLATFORM_LOCAL_PASSWORD`, and a long random `PLATFORM_SESSION_SIGNING_KEY`. Set `WORKFLOW_MANAGEMENT_SERVICE_TOKEN` to the same value as the workflow service's token. Then run:
+Edit `.env`: set a long random `PLATFORM_SESSION_SIGNING_KEY`. `PLATFORM_LOCAL_EMAIL` and `PLATFORM_LOCAL_PASSWORD` remain optional for migration from the original demo login. Set `WORKFLOW_MANAGEMENT_SERVICE_TOKEN` to the same value as the workflow service's token. Then run:
 
 ```bash
 python -m uvicorn agent_platform.main:app --reload --port 8001
 ```
 
-Open `http://127.0.0.1:8001/docs`. Sign in through `POST /api/v1/auth/login`; use its returned `access_token` as the bearer credential on platform API calls. Sessions expire after `PLATFORM_SESSION_TTL_SECONDS` (12 hours by default).
+Open the console and choose **Sign up** to create a local account and private tenant. The API endpoint is `POST /api/v1/auth/signup`; existing users sign in at `POST /api/v1/auth/login`. Both return an `access_token` for bearer API calls. Account records and scrypt password hashes are stored in `.local/studio.db`; the plain password is never stored. Sessions expire after `PLATFORM_SESSION_TTL_SECONDS` (12 hours by default).
 
 ```json
-{"email":"developer@example.local","password":"your-local-password"}
+{"email":"developer@example.local","password":"choose-a-password-of-at-least-10-characters"}
 ```
 
 The old `PLATFORM_DEMO_API_KEY` remains accepted temporarily for local compatibility. Remove it after the console switches to email/password sign-in.
