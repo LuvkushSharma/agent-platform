@@ -206,6 +206,11 @@ async def memory_episode(body: dict, tenant: str = Depends(require_demo_tenant))
     return await _memory_call('POST', '/v1/episodes', body=body)
 
 
+@router.get('/memory/episodes/{episode_id}')
+async def memory_episode_detail(episode_id: str, tenant: str = Depends(require_demo_tenant)):
+    return await _memory_call('GET', f'/v1/episodes/{episode_id}')
+
+
 @router.get('/memory/operations')
 async def memory_operations(limit: int = 20, tenant: str = Depends(require_demo_tenant)):
     return await _memory_call('GET', '/v1/operations', params={'limit': min(max(limit, 1), 100)})
