@@ -17,10 +17,11 @@ CATALOG = [
     {'id': 'manual_trigger', 'name': 'Manual trigger', 'available': True},
     {'id': 'transform', 'name': 'Set fields', 'available': True},
     {'id': 'condition', 'name': 'AND / OR condition', 'available': True},
+    {'id': 'agent', 'name': 'Run an agent', 'available': True, 'reason': 'Calls an active agent profile through the platform API'},
     {'id': 'end', 'name': 'Finish', 'available': True},
-    {'id': 'custom_code', 'name': 'Python / Node code', 'available': False, 'reason': 'Isolated runtime adapter required'},
-    {'id': 'llm', 'name': 'AI model', 'available': False, 'reason': 'Workflow model activity required'},
-    {'id': 'http', 'name': 'HTTP request', 'available': False, 'reason': 'Gateway adapter required'},
+    {'id': 'custom_code', 'name': 'Python / Node code', 'available': True, 'reason': 'Runs in the trusted local workflow worker with a time and output limit'},
+    {'id': 'llm', 'name': 'AI model', 'available': True, 'reason': 'Uses the workspace model credentials configured on the platform server'},
+    {'id': 'http', 'name': 'HTTP request', 'available': True, 'reason': 'Calls a configured HTTPS endpoint from the workflow worker'},
 ]
 
 def database():

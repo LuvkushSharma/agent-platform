@@ -173,6 +173,20 @@ def require_demo_tenant(authorization: str | None = Header(default=None)) -> str
     raise _UNAUTHORIZED
 
 
+def require_workflow_service_tenant(
+    authorization: str | None = Header(default=None),
+    x_tenant_id: str | None = Header(default=None),
+) -> str:
+    """Authenticate internal Temporal activities and preserve the tenant scope."""
+    expected = settings.workflow_management_service_token.get_secret_value()
+    provided = authorization.removeprefix("Bearer ") if authorization and authorization.startswith("Bearer ") else ""
+    if not expected or not provided or not secrets.compare_digest(provided, expected):
+        raise _UNAUTHORIZED
+    if not x_tenant_id or len(x_tenant_id) > 200 or any(char in x_tenant_id for char in "\r\n"):
+        raise HTTPException(400, "A valid X-Tenant-ID header is required")
+    return x_tenant_id
+
+
 @router.get("/me")
 def current_user(authorization: str | None = Header(default=None)) -> dict[str, str]:
     if settings.app_env != "local":

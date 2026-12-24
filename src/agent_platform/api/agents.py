@@ -13,7 +13,8 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from agent_platform.api.auth import require_demo_tenant
+from agent_platform.api.auth import require_demo_tenant, require_workflow_service_tenant
+from agent_platform.api.gateway import call_custom_tool
 from agent_platform.api.studio import _memory_call, qdrant, vectors
 from agent_platform.config import settings
 
@@ -28,6 +29,11 @@ class AgentRunRequest(BaseModel):
     message: str = Field(min_length=1, max_length=20_000)
     user_id: str | None = Field(default=None, min_length=1, max_length=256)
     session_id: str | None = Field(default=None, min_length=1, max_length=256)
+
+
+class WorkflowModelRequest(BaseModel):
+    system_prompt: str = Field(min_length=1, max_length=20_000)
+    message: str = Field(min_length=1, max_length=20_000)
 
 
 def database() -> sqlite3.Connection:
@@ -130,7 +136,7 @@ async def request_model(messages: list[dict[str, Any]], tools: list[dict[str, An
         return response.json()["choices"][0]["message"]
 
 
-def _tool_definitions(selected: set[str], profiles: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _tool_definitions(selected: set[str], profiles: list[dict[str, Any]], custom_tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     definitions = []
     if "delegate_to_agent" in selected and profiles:
         definitions.append({"type": "function", "function": {
@@ -159,7 +165,22 @@ def _tool_definitions(selected: set[str], profiles: list[dict[str, Any]]) -> lis
                 "query": {"type": "string", "minLength": 1, "maxLength": 4000},
             }, "required": ["query"], "additionalProperties": False},
         }})
+    for tool in custom_tools:
+        if tool["id"] in selected:
+            definitions.append({"type": "function", "function": {
+                "name": tool["id"],
+                "description": tool["config"]["description"],
+                "parameters": tool["config"]["input_schema"],
+            }})
     return definitions
+
+
+def _custom_tools(db: sqlite3.Connection, tenant: str) -> list[dict[str, Any]]:
+    rows = db.execute(
+        "SELECT body FROM resources WHERE tenant=? AND kind='gateway_tools' ORDER BY rowid",
+        (tenant,),
+    ).fetchall()
+    return [json.loads(row[0]) for row in rows]
 
 
 async def _dispatch_tool(
@@ -215,6 +236,9 @@ async def _dispatch_tool(
             return found.get("result", {}).get("points", [])
         except (httpx.HTTPError, ValueError, KeyError) as exc:
             raise HTTPException(502, "Knowledge search failed; check Qdrant and embedding configuration") from exc
+    custom_tool = next((tool for tool in _custom_tools(db, tenant) if tool["id"] == name), None)
+    if custom_tool:
+        return await call_custom_tool(custom_tool, arguments)
     raise HTTPException(403, "This tool is not enabled for the agent")
 
 
@@ -236,7 +260,9 @@ async def _run_agent(
 
     active_profiles = [item for item in _active_profiles(db, tenant) if item["id"] not in (*stack, agent_id)]
     requested_tools = profile.get("config", {}).get("tools", [])
-    selected = set(tool for tool in requested_tools if tool in {"delegate_to_agent", "search_memory", "search_knowledge"}) if isinstance(requested_tools, list) else set()
+    custom_tools = _custom_tools(db, tenant)
+    allowed_tools = {"delegate_to_agent", "search_memory", "search_knowledge", *(tool["id"] for tool in custom_tools)}
+    selected = set(tool for tool in requested_tools if tool in allowed_tools) if isinstance(requested_tools, list) else set()
     available = active_profiles if "delegate_to_agent" in selected else []
     config = profile.get("config", {})
     messages: list[dict[str, Any]] = [
@@ -247,7 +273,7 @@ async def _run_agent(
     entry = trace[-1]
     for _turn in range(MAX_MODEL_TURNS):
         try:
-            tools = _tool_definitions(selected, available)
+            tools = _tool_definitions(selected, available, custom_tools)
             model_message = await request_model(messages, tools, profile)
         except httpx.HTTPError as exc:
             raise HTTPException(502, "Agent model request failed; check provider configuration") from exc
@@ -313,6 +339,49 @@ async def run_agent(
             (run["id"], tenant, agent_id, json.dumps(run), run["created_at"]),
         )
     return run
+
+
+@router.post("/internal/{agent_id}/runs", status_code=201, include_in_schema=False)
+async def run_agent_from_workflow(
+    agent_id: str,
+    request: AgentRunRequest,
+    tenant: str = Depends(require_workflow_service_tenant),
+) -> dict[str, Any]:
+    """Internal workflow activity entry point with tenant-scoped service auth."""
+    with database() as db:
+        profile = _profile(db, tenant, agent_id)
+        if profile.get("config", {}).get("status") != "active":
+            raise HTTPException(409, "The workflow's selected agent is not active")
+        trace: list[dict[str, Any]] = []
+        output = await _run_agent(db, tenant, profile, request.message, (), trace, {"handoffs": 0, "tool_calls": 0}, request)
+        run = {
+            "id": str(uuid.uuid4()), "agent_id": agent_id, "status": "completed",
+            "input": request.model_dump(), "output": output, "trace": trace,
+            "created_at": datetime.now(UTC).isoformat(),
+        }
+        db.execute(
+            "INSERT INTO agent_runs (id, tenant, agent_id, body, created_at) VALUES (?, ?, ?, ?, ?)",
+            (run["id"], tenant, agent_id, json.dumps(run), run["created_at"]),
+        )
+    return run
+
+
+@router.post("/internal/llm", include_in_schema=False)
+async def run_model_from_workflow(
+    request: WorkflowModelRequest,
+    tenant: str = Depends(require_workflow_service_tenant),
+) -> dict[str, str]:
+    """Run a single workspace-default model turn for a workflow activity."""
+    profile = {"id": "workflow-model", "config": {"model_provider": "workspace_default"}}
+    try:
+        result = await request_model(
+            [{"role": "system", "content": request.system_prompt}, {"role": "user", "content": request.message}],
+            [],
+            profile,
+        )
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, "Workflow model request failed; check provider configuration") from exc
+    return {"tenant_id": tenant, "output": str(result.get("content") or "")}
 
 
 @router.get("/{agent_id}/runs")

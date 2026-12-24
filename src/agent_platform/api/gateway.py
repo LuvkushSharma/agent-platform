@@ -1,14 +1,66 @@
-"""Built-in agent tool catalog and configuration-based availability."""
+"""Tenant-scoped built-in and configurable HTTP agent tools."""
 
 import asyncio
+import json
+import os
+import re
+import socket
+import ipaddress
+import uuid
+from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends
+import httpx
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field, field_validator
 
 from agent_platform.api.auth import require_demo_tenant
 from agent_platform.api.studio import _service_reachable
 from agent_platform.config import settings
 
 router = APIRouter(prefix="/api/v1/gateway", tags=["tool gateway"])
+
+
+class HttpToolCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+    description: str = Field(min_length=8, max_length=1000)
+    method: str = Field(pattern="^(GET|POST|PUT|PATCH|DELETE)$")
+    url: str = Field(min_length=8, max_length=2000)
+    input_schema: dict[str, object] = Field(default_factory=lambda: {"type": "object", "properties": {}, "required": []})
+    auth_header: str = Field(default="Authorization", min_length=1, max_length=100)
+    auth_env_var: str | None = Field(default=None, max_length=100)
+    auth_prefix: str = Field(default="Bearer ", max_length=40)
+
+    @field_validator("auth_env_var")
+    @classmethod
+    def valid_env_reference(cls, value: str | None) -> str | None:
+        if value and not re.fullmatch(r"[A-Z][A-Z0-9_]{1,99}", value):
+            raise ValueError("Use an uppercase environment variable name, such as INVENTORY_API_KEY")
+        return value
+
+
+def validate_endpoint(url: str) -> None:
+    parsed = urlsplit(url)
+    local_http = settings.app_env == "local" and parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+    if parsed.scheme != "https" and not local_http:
+        raise HTTPException(422, "Tool endpoints must use HTTPS (HTTP is allowed for localhost in local development)")
+    if not parsed.hostname or parsed.username or parsed.password or parsed.fragment:
+        raise HTTPException(422, "Enter a valid HTTPS endpoint without embedded credentials or a fragment")
+
+
+def validate_input_schema(schema: dict[str, object]) -> None:
+    if schema.get("type") != "object" or not isinstance(schema.get("properties", {}), dict):
+        raise HTTPException(422, "Input schema must be a JSON object schema with a properties object")
+    properties = schema.get("properties", {})
+    if len(properties) > 30:
+        raise HTTPException(422, "A tool can have at most 30 inputs")
+    for key, definition in properties.items():
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", key) or not isinstance(definition, dict):
+            raise HTTPException(422, "Input names must be simple identifiers with a JSON type")
+        if definition.get("type") not in {"string", "integer", "number", "boolean", "array", "object"}:
+            raise HTTPException(422, f"Input '{key}' has an unsupported JSON type")
+    required = schema.get("required", [])
+    if not isinstance(required, list) or any(key not in properties for key in required):
+        raise HTTPException(422, "Required inputs must reference properties in the schema")
 
 
 @router.get("/tools")
@@ -26,7 +78,7 @@ async def list_tools(tenant: str = Depends(require_demo_tenant)) -> list[dict[st
         and bool(settings.qdrant_url)
         and qdrant_reachable
     )
-    return [
+    builtins = [
         {
             "id": "delegate_to_agent",
             "name": "Delegate to agent",
@@ -49,3 +101,106 @@ async def list_tools(tenant: str = Depends(require_demo_tenant)) -> list[dict[st
             "reason": None if knowledge_available else "Configure embedding credentials/model and start Qdrant.",
         },
     ]
+    from agent_platform.api.studio import database
+
+    with database() as db:
+        rows = db.execute("SELECT body FROM resources WHERE tenant=? AND kind='gateway_tools' ORDER BY rowid DESC", (tenant,)).fetchall()
+    custom = []
+    for (raw,) in rows:
+        tool = json.loads(raw)
+        config = tool["config"]
+        reference = config.get("auth_env_var")
+        ready = not reference or bool(os.environ.get(reference))
+        custom.append({
+            "id": tool["id"], "name": tool["name"], "description": config["description"],
+            "available": ready,
+            "reason": None if ready else f"Set {reference} in the platform backend environment and restart it.",
+            "custom": True, "method": config["method"], "url": config["url"],
+            "auth_env_var": reference,
+        })
+    return [*builtins, *custom]
+
+
+@router.post("/tools", status_code=201)
+def create_tool(body: HttpToolCreate, tenant: str = Depends(require_demo_tenant)) -> dict[str, object]:
+    """Save an HTTP tool. Secret values are never accepted from the browser."""
+    from agent_platform.api.studio import persist
+
+    validate_endpoint(body.url)
+    validate_input_schema(body.input_schema)
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,99}", body.auth_header):
+        raise HTTPException(422, "Auth header must be a valid HTTP header name")
+    config = body.model_dump()
+    tool_id = "custom_" + uuid.uuid4().hex[:20]
+    return persist("gateway_tools", tenant, {"id": tool_id, "name": body.name, "config": config})
+
+
+@router.delete("/tools/{tool_id}", status_code=204)
+def delete_tool(tool_id: str, tenant: str = Depends(require_demo_tenant)) -> None:
+    from agent_platform.api.studio import database
+
+    with database() as db:
+        deleted = db.execute("DELETE FROM resources WHERE id=? AND tenant=? AND kind='gateway_tools'", (tool_id, tenant))
+        if not deleted.rowcount:
+            raise HTTPException(404, "Custom gateway tool not found")
+
+
+async def call_custom_tool(tool: dict[str, object], arguments: dict[str, object]) -> object:
+    config = tool["config"]
+    schema = config["input_schema"]
+    properties = schema.get("properties", {})
+    required = schema.get("required", [])
+    if set(arguments) - set(properties):
+        raise HTTPException(422, "Custom tool received an input that is not in its configured schema")
+    missing = [key for key in required if key not in arguments]
+    if missing:
+        raise HTTPException(422, "Custom tool is missing required input: " + ", ".join(missing))
+    type_checks = {
+        "string": lambda value: isinstance(value, str),
+        "integer": lambda value: isinstance(value, int) and not isinstance(value, bool),
+        "number": lambda value: isinstance(value, (int, float)) and not isinstance(value, bool),
+        "boolean": lambda value: isinstance(value, bool),
+        "array": lambda value: isinstance(value, list),
+        "object": lambda value: isinstance(value, dict),
+    }
+    for key, value in arguments.items():
+        expected = properties[key].get("type")
+        if not type_checks[expected](value):
+            raise HTTPException(422, f"Custom tool input '{key}' must be {expected}")
+    if len(json.dumps(arguments)) > 30_000:
+        raise HTTPException(413, "Custom tool input is too large")
+    url = str(config["url"])
+    validate_endpoint(url)
+    parsed = urlsplit(url)
+    # Prevent tool definitions from turning the API into an SSRF proxy. Localhost
+    # is intentionally available only in the local developer environment.
+    if parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        loop = asyncio.get_running_loop()
+        try:
+            addresses = await loop.getaddrinfo(parsed.hostname, parsed.port or 443, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise HTTPException(502, "Tool host could not be resolved") from exc
+        if not addresses or any(not ipaddress.ip_address(item[4][0]).is_global for item in addresses):
+            raise HTTPException(403, "Tool endpoint resolves to a non-public address")
+    headers = {"Accept": "application/json"}
+    reference = config.get("auth_env_var")
+    if reference:
+        secret = os.environ.get(str(reference))
+        if not secret:
+            raise HTTPException(503, f"Set {reference} in the platform backend environment and restart it")
+        headers[str(config["auth_header"])] = str(config.get("auth_prefix", "")) + secret
+    query = arguments if config["method"] == "GET" else None
+    payload = None if config["method"] == "GET" else arguments
+    try:
+        async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
+            response = await client.request(str(config["method"]), url, params=query, json=payload, headers=headers)
+            response.raise_for_status()
+            content_type = response.headers.get("content-type", "")
+            result = response.json() if "json" in content_type else response.text[:20_000]
+            if len(json.dumps(result, default=str)) > 30_000:
+                return {"truncated": True, "result": json.dumps(result, default=str)[:30_000]}
+            return result
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(502, f"Custom tool endpoint returned HTTP {exc.response.status_code}") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, "Custom tool request failed") from exc
