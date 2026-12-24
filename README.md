@@ -81,7 +81,7 @@ python -m pytest
 ## Next implementation slices
 
 1. Replace the local demo key with real user and tenant authentication.
-2. Add a real agent runtime, tool gateway, and agent run traces; agent profiles are editable, but do not execute yet.
+2. Expand the agent runtime with a production tool gateway, provider management, and durable production storage.
 3. Expand workflow actions and execution policies beyond the current local graph runtime.
 4. Add knowledge ingestion status and production-grade provider/secret management.
 
@@ -110,7 +110,7 @@ The executable graph runtime currently supports a manual trigger, `transform` va
 
 ## Agent profiles and handoffs
 
-Agent profiles are drafts until activated. The agent runtime uses the configured `STUDIO_LLM_BASE_URL`, `STUDIO_LLM_API_KEY`, and `STUDIO_LLM_MODEL`; model credentials stay on the server. An active agent may ask another active profile to handle a focused subtask through the `delegate_to_agent` tool. Calls are tenant-scoped, limited to four levels and eight handoffs per run, and cycles are rejected. Completed runs and per-agent handoff steps are stored in the local studio database.
+Agent profiles are drafts until activated. Each profile can choose `workspace_default`, `openrouter`, or `google`. The `workspace_default` option uses `STUDIO_LLM_BASE_URL`, `STUDIO_LLM_API_KEY`, and `STUDIO_LLM_MODEL`. OpenRouter uses the server-side `OPENROUTER_API_KEY` and optional `OPENROUTER_DEFAULT_MODEL`; Google Gemini uses `GOOGLE_API_KEY`, `GOOGLE_LLM_BASE_URL`, and `GOOGLE_LLM_MODEL`. A profile's optional model name overrides that provider's default. The credentials are never stored in the profile or sent to the browser. An active agent may ask another active profile to handle a focused subtask through the `delegate_to_agent` tool. Calls are tenant-scoped, limited to four levels and eight handoffs per run, and cycles are rejected. Completed runs and per-agent handoff steps are stored in the local studio database.
 
 | Method | Path | Purpose |
 | --- | --- | --- |

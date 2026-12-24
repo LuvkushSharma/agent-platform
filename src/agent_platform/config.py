@@ -10,6 +10,11 @@ class Settings(BaseSettings):
     studio_llm_base_url: str = "https://openrouter.ai/api/v1"
     studio_llm_api_key: SecretStr = SecretStr("")
     studio_llm_model: str = "openrouter/free"
+    openrouter_api_key: SecretStr = SecretStr("")
+    openrouter_default_model: str = "openrouter/free"
+    google_api_key: SecretStr = SecretStr("")
+    google_llm_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai"
+    google_llm_model: str = "gemini-3.5-flash-lite"
     embedding_base_url: str = "https://api.openai.com/v1"
     embedding_api_key: SecretStr = SecretStr("")
     embedding_model: str = ""

@@ -86,16 +86,43 @@ def archive_agent(agent_id: str, tenant: str = Depends(require_demo_tenant)) -> 
     return profile
 
 
-async def request_model(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
-    """Call the configured OpenAI-compatible model without exposing its key."""
-    key = settings.studio_llm_api_key.get_secret_value()
+def resolve_provider(profile: dict[str, Any]) -> tuple[str, str, str]:
+    """Resolve a profile's provider without ever returning credentials to callers."""
+    config = profile.get("config", {})
+    provider = str(config.get("model_provider") or "workspace_default").strip().casefold()
+    model_override = str(config.get("model") or "").strip()
+    if provider == "workspace_default":
+        base_url = settings.studio_llm_base_url
+        key = settings.studio_llm_api_key.get_secret_value()
+        model = model_override or settings.studio_llm_model
+        credential_name = "STUDIO_LLM_API_KEY"
+    elif provider == "openrouter":
+        base_url = "https://openrouter.ai/api/v1"
+        key = settings.openrouter_api_key.get_secret_value()
+        model = model_override or settings.openrouter_default_model
+        credential_name = "OPENROUTER_API_KEY"
+    elif provider in {"google", "gemini"}:
+        base_url = settings.google_llm_base_url
+        key = settings.google_api_key.get_secret_value()
+        model = model_override or settings.google_llm_model
+        credential_name = "GOOGLE_API_KEY"
+    else:
+        raise HTTPException(422, f"Unsupported agent model provider: {provider}")
     if not key:
-        raise HTTPException(503, "Configure STUDIO_LLM_API_KEY and STUDIO_LLM_MODEL to run agents")
+        raise HTTPException(503, f"Configure {credential_name} in the platform backend environment to run this agent")
+    if not model:
+        raise HTTPException(503, f"No model is configured for provider '{provider}'; set a model in the agent profile or backend defaults")
+    return base_url.rstrip("/"), key, model
+
+
+async def request_model(messages: list[dict[str, Any]], tools: list[dict[str, Any]], profile: dict[str, Any]) -> dict[str, Any]:
+    """Call the profile's OpenAI-compatible provider using server-side credentials."""
+    base_url, key, model = resolve_provider(profile)
     async with httpx.AsyncClient(timeout=60) as client:
         response = await client.post(
-            settings.studio_llm_base_url.rstrip("/") + "/chat/completions",
+            base_url + "/chat/completions",
             headers={"Authorization": f"Bearer {key}"},
-            json={"model": settings.studio_llm_model, "messages": messages, "tools": tools, "tool_choice": "auto"},
+            json={"model": model, "messages": messages, "tools": tools, "tool_choice": "auto"},
         )
         response.raise_for_status()
         return response.json()["choices"][0]["message"]
@@ -149,7 +176,7 @@ async def _run_agent(
     entry = trace[-1]
     for _turn in range(MAX_MODEL_TURNS):
         try:
-            model_message = await request_model(messages, [_delegate_tool(available)] if available else [])
+            model_message = await request_model(messages, [_delegate_tool(available)] if available else [], profile)
         except httpx.HTTPError as exc:
             raise HTTPException(502, "Agent model request failed; check provider configuration") from exc
         tool_calls = model_message.get("tool_calls") or []

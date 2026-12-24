@@ -3,6 +3,9 @@
 import json
 
 from fastapi.testclient import TestClient
+from fastapi import HTTPException
+from pydantic import SecretStr
+import pytest
 
 from agent_platform.api import agents as runtime
 from agent_platform.config import settings
@@ -37,7 +40,7 @@ def test_active_agent_can_delegate_to_active_specialist_and_saves_trace(monkeypa
 
         calls = []
 
-        async def model(messages, tools):
+        async def model(messages, tools, profile):
             calls.append((messages, tools))
             system_prompt = messages[0]["content"]
             if system_prompt == "Route specialist work and summarize it." and len(messages) == 2:
@@ -71,6 +74,39 @@ def test_active_agent_can_delegate_to_active_specialist_and_saves_trace(monkeypa
         assert listed.status_code == 200
         assert listed.json()[0]["id"] == run["id"]
         assert len(calls) == 3
+
+
+def test_profile_provider_overrides_use_backend_credentials(monkeypatch):
+    monkeypatch.setattr(settings, "openrouter_api_key", SecretStr("openrouter-secret"))
+    monkeypatch.setattr(settings, "google_api_key", SecretStr("google-secret"))
+    monkeypatch.setattr(settings, "studio_llm_api_key", SecretStr("default-secret"))
+    monkeypatch.setattr(settings, "studio_llm_base_url", "https://default.example/v1")
+    monkeypatch.setattr(settings, "studio_llm_model", "default-model")
+
+    base, key, model = runtime.resolve_provider({"config": {"model_provider": "openrouter", "model": "openai/gpt-4o-mini"}})
+    assert (base, key, model) == ("https://openrouter.ai/api/v1", "openrouter-secret", "openai/gpt-4o-mini")
+
+    base, key, model = runtime.resolve_provider({"config": {"model_provider": "google"}})
+    assert base == settings.google_llm_base_url
+    assert key == "google-secret"
+    assert model == settings.google_llm_model
+
+    base, key, model = runtime.resolve_provider({"config": {"model_provider": "workspace_default"}})
+    assert (base, key, model) == ("https://default.example/v1", "default-secret", "default-model")
+
+
+def test_profile_provider_requires_its_server_side_key(monkeypatch):
+    monkeypatch.setattr(settings, "google_api_key", SecretStr(""))
+    with pytest.raises(HTTPException) as error:
+        runtime.resolve_provider({"config": {"model_provider": "google"}})
+    assert error.value.status_code == 503
+    assert "GOOGLE_API_KEY" in error.value.detail
+
+
+def test_unknown_profile_provider_is_rejected():
+    with pytest.raises(HTTPException) as error:
+        runtime.resolve_provider({"config": {"model_provider": "unknown"}})
+    assert error.value.status_code == 422
 
 
 def test_draft_agent_cannot_run(monkeypatch, tmp_path):
