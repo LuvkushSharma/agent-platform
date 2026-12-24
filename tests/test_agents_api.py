@@ -19,11 +19,11 @@ def _configure(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "platform_demo_api_key", type(settings.platform_demo_api_key)("test-key"))
 
 
-def _create_agent(client: TestClient, name: str, prompt: str) -> str:
+def _create_agent(client: TestClient, name: str, prompt: str, tools=None) -> str:
     response = client.post(
         "/api/v1/resources/agents",
         headers={"Authorization": "Bearer test-key"},
-        json={"name": name, "config": {"system_prompt": prompt, "status": "draft"}},
+        json={"name": name, "config": {"system_prompt": prompt, "status": "draft", "tools": tools if tools is not None else ["delegate_to_agent"]}},
     )
     assert response.status_code == 201
     return response.json()["id"]
@@ -107,6 +107,93 @@ def test_unknown_profile_provider_is_rejected():
     with pytest.raises(HTTPException) as error:
         runtime.resolve_provider({"config": {"model_provider": "unknown"}})
     assert error.value.status_code == 422
+
+
+def test_memory_tool_is_allowlisted_scoped_and_traced(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    calls = []
+    async def memory(method, path, *, tenant, body=None, **kwargs):
+        calls.append((method, path, tenant, body))
+        return {"results": [{"content": "Prefers concise answers."}]}
+    monkeypatch.setattr(runtime, "_memory_call", memory)
+    with TestClient(app) as client:
+        headers = {"Authorization": "Bearer test-key"}
+        agent_id = _create_agent(client, "Memory user", "Use memory", ["search_memory"])
+        client.post(f"/api/v1/agents/{agent_id}/activate", headers=headers)
+        responses = iter([
+            {"tool_calls": [{"id": "memory-1", "function": {"name": "search_memory", "arguments": json.dumps({"query": "response style"})}}]},
+            {"content": "The user prefers concise answers."},
+        ])
+        async def model(messages, tools, profile):
+            assert tools[0]["function"]["name"] == "search_memory"
+            return next(responses)
+        monkeypatch.setattr(runtime, "request_model", model)
+        response = client.post(f"/api/v1/agents/{agent_id}/runs", headers=headers, json={"message": "How should I respond?", "user_id": "user-7", "session_id": "session-3"})
+    assert response.status_code == 201
+    assert calls[0][2] == "tenant-a"
+    assert calls[0][3]["scope"] == {"user_id": "user-7", "agent_id": agent_id, "session_id": "session-3"}
+    assert response.json()["trace"][0]["tool_calls"][0]["output"]["results"][0]["content"] == "Prefers concise answers."
+
+
+def test_unselected_tool_cannot_be_called(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    with TestClient(app) as client:
+        headers = {"Authorization": "Bearer test-key"}
+        agent_id = _create_agent(client, "No tools", "Do not use tools", [])
+        client.post(f"/api/v1/agents/{agent_id}/activate", headers=headers)
+        async def model(messages, tools, profile):
+            assert tools == []
+            return {"tool_calls": [{"id": "nope", "function": {"name": "search_memory", "arguments": '{"query":"x"}'}}]}
+        monkeypatch.setattr(runtime, "request_model", model)
+        response = client.post(f"/api/v1/agents/{agent_id}/runs", headers=headers, json={"message": "Try a tool"})
+    assert response.status_code == 403
+
+
+def test_knowledge_tool_filters_by_tenant_and_saves_result_trace(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    calls = []
+    async def embed(texts):
+        assert texts == ["late shipment policy"]
+        return [[0.1, 0.2]]
+    async def search(method, path, body=None):
+        calls.append((method, path, body))
+        return {"result": {"points": [{"score": 0.9, "payload": {"tenant": "tenant-a", "text": "Notify the carrier."}}]}}
+    monkeypatch.setattr(runtime, "vectors", embed)
+    monkeypatch.setattr(runtime, "qdrant", search)
+    monkeypatch.setattr(settings, "embedding_model", "embed-model")
+    with TestClient(app) as client:
+        headers = {"Authorization": "Bearer test-key"}
+        agent_id = _create_agent(client, "Knowledge user", "Search policy", ["search_knowledge"])
+        client.post(f"/api/v1/agents/{agent_id}/activate", headers=headers)
+        responses = iter([
+            {"tool_calls": [{"id": "knowledge-1", "function": {"name": "search_knowledge", "arguments": json.dumps({"query": "late shipment policy"})}}]},
+            {"content": "Notify the carrier."},
+        ])
+        async def model(messages, tools, profile):
+            assert tools[0]["function"]["name"] == "search_knowledge"
+            return next(responses)
+        monkeypatch.setattr(runtime, "request_model", model)
+        response = client.post(f"/api/v1/agents/{agent_id}/runs", headers=headers, json={"message": "What does policy say?"})
+    assert response.status_code == 201
+    must = calls[0][2]["filter"]["must"]
+    assert {item["key"]: item["match"]["value"] for item in must} == {"tenant": "tenant-a", "model": "embed-model"}
+    assert response.json()["trace"][0]["tool_calls"][0]["output"][0]["payload"]["text"] == "Notify the carrier."
+
+
+def test_gateway_catalog_reports_service_availability(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    from agent_platform.api import gateway
+    monkeypatch.setattr(settings, "memory_api_key", SecretStr("memory-key"))
+    monkeypatch.setattr(settings, "embedding_api_key", SecretStr("embed-key"))
+    monkeypatch.setattr(settings, "embedding_model", "embed-model")
+    async def reachable(url):
+        return True
+    monkeypatch.setattr(gateway, "_service_reachable", reachable)
+    with TestClient(app) as client:
+        result = client.get("/api/v1/gateway/tools", headers={"Authorization": "Bearer test-key"})
+    assert result.status_code == 200
+    assert {tool["id"] for tool in result.json()} == {"delegate_to_agent", "search_memory", "search_knowledge"}
+    assert all(tool["available"] for tool in result.json())
 
 
 def test_draft_agent_cannot_run(monkeypatch, tmp_path):

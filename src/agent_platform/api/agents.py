@@ -14,12 +14,14 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from agent_platform.api.auth import require_demo_tenant
+from agent_platform.api.studio import _memory_call, qdrant, vectors
 from agent_platform.config import settings
 
 router = APIRouter(prefix="/api/v1/agents", tags=["agents"])
 MAX_HANDOFF_DEPTH = 4
 MAX_MODEL_TURNS = 8
 MAX_HANDOFFS_PER_RUN = 8
+MAX_TOOL_CALLS_PER_RUN = 12
 
 
 class AgentRunRequest(BaseModel):
@@ -128,27 +130,92 @@ async def request_model(messages: list[dict[str, Any]], tools: list[dict[str, An
         return response.json()["choices"][0]["message"]
 
 
-def _delegate_tool(profiles: list[dict[str, Any]]) -> dict[str, Any]:
-    choices = [
-        {"type": "string", "const": profile["id"], "description": profile["name"]}
-        for profile in profiles
-    ]
-    return {
-        "type": "function",
-        "function": {
+def _tool_definitions(selected: set[str], profiles: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    definitions = []
+    if "delegate_to_agent" in selected and profiles:
+        definitions.append({"type": "function", "function": {
             "name": "delegate_to_agent",
-            "description": "Ask one of the listed active specialist agents to complete a focused subtask. Use this when its expertise is relevant.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "agent_id": {"type": "string", "enum": [item["const"] for item in choices]},
-                    "task": {"type": "string", "minLength": 1, "maxLength": 10000},
-                },
-                "required": ["agent_id", "task"],
-                "additionalProperties": False,
-            },
-        },
-    }
+            "description": "Ask one of the listed active specialist agents to complete a focused subtask.",
+            "parameters": {"type": "object", "properties": {
+                "agent_id": {"type": "string", "enum": [profile["id"] for profile in profiles]},
+                "task": {"type": "string", "minLength": 1, "maxLength": 10000},
+            }, "required": ["agent_id", "task"], "additionalProperties": False},
+        }})
+    if "search_memory" in selected:
+        definitions.append({"type": "function", "function": {
+            "name": "search_memory",
+            "description": "Search tenant-isolated Agentic Memory for useful context about this user or session.",
+            "parameters": {"type": "object", "properties": {
+                "query": {"type": "string", "minLength": 1, "maxLength": 2000},
+                "mode": {"type": "string", "enum": ["hybrid", "semantic", "lexical"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 10},
+            }, "required": ["query"], "additionalProperties": False},
+        }})
+    if "search_knowledge" in selected:
+        definitions.append({"type": "function", "function": {
+            "name": "search_knowledge",
+            "description": "Search this tenant's indexed knowledge base for relevant passages.",
+            "parameters": {"type": "object", "properties": {
+                "query": {"type": "string", "minLength": 1, "maxLength": 4000},
+            }, "required": ["query"], "additionalProperties": False},
+        }})
+    return definitions
+
+
+async def _dispatch_tool(
+    name: str,
+    arguments: dict[str, Any],
+    *,
+    db: sqlite3.Connection,
+    tenant: str,
+    profile: dict[str, Any],
+    request: AgentRunRequest,
+    stack: tuple[str, ...],
+    trace: list[dict[str, Any]],
+    budget: dict[str, int],
+) -> Any:
+    if name == "delegate_to_agent":
+        available = [item for item in _active_profiles(db, tenant) if item["id"] not in (*stack, profile["id"])]
+        child_id = str(arguments.get("agent_id", ""))
+        task = str(arguments.get("task", "")).strip()
+        child = next((item for item in available if item["id"] == child_id), None)
+        if child is None or not task or len(task) > 10_000:
+            raise HTTPException(403, "Agent handoff target is unavailable or not active")
+        return await _run_agent(db, tenant, child, task, (*stack, profile["id"]), trace, budget, request)
+    if name == "search_memory":
+        query = str(arguments.get("query", "")).strip()
+        if not query or len(query) > 2000:
+            raise HTTPException(422, "Memory search query must be 1 to 2000 characters")
+        body = {
+            "query": query,
+            "scope": {key: value for key, value in {
+                "user_id": request.user_id,
+                "agent_id": profile["id"],
+                "session_id": request.session_id,
+            }.items() if value},
+            "mode": arguments.get("mode", "hybrid"),
+            "limit": min(max(int(arguments.get("limit", 5)), 1), 10),
+        }
+        return await _memory_call("POST", "/v1/memories/search", tenant=tenant, body=body)
+    if name == "search_knowledge":
+        query_text = str(arguments.get("query", "")).strip()
+        if not query_text or len(query_text) > 4000:
+            raise HTTPException(422, "Knowledge query must be 1 to 4000 characters")
+        try:
+            query_vector = (await vectors([query_text]))[0]
+            found = await qdrant("POST", f"/collections/{settings.qdrant_collection}/points/query", {
+                "query": query_vector,
+                "limit": 5,
+                "with_payload": True,
+                "filter": {"must": [
+                    {"key": "tenant", "match": {"value": tenant}},
+                    {"key": "model", "match": {"value": settings.embedding_model}},
+                ]},
+            })
+            return found.get("result", {}).get("points", [])
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            raise HTTPException(502, "Knowledge search failed; check Qdrant and embedding configuration") from exc
+    raise HTTPException(403, "This tool is not enabled for the agent")
 
 
 async def _run_agent(
@@ -159,6 +226,7 @@ async def _run_agent(
     stack: tuple[str, ...],
     trace: list[dict[str, Any]],
     budget: dict[str, int],
+    request: AgentRunRequest,
 ) -> str:
     agent_id = profile["id"]
     if agent_id in stack:
@@ -166,17 +234,21 @@ async def _run_agent(
     if len(stack) >= MAX_HANDOFF_DEPTH:
         raise HTTPException(409, f"Agent handoff depth limit ({MAX_HANDOFF_DEPTH}) reached")
 
-    available = [item for item in _active_profiles(db, tenant) if item["id"] not in (*stack, agent_id)]
+    active_profiles = [item for item in _active_profiles(db, tenant) if item["id"] not in (*stack, agent_id)]
+    requested_tools = profile.get("config", {}).get("tools", [])
+    selected = set(tool for tool in requested_tools if tool in {"delegate_to_agent", "search_memory", "search_knowledge"}) if isinstance(requested_tools, list) else set()
+    available = active_profiles if "delegate_to_agent" in selected else []
     config = profile.get("config", {})
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": str(config.get("system_prompt", ""))},
         {"role": "user", "content": message},
     ]
-    trace.append({"agent_id": agent_id, "agent_name": profile["name"], "input": message, "handoffs": []})
+    trace.append({"agent_id": agent_id, "agent_name": profile["name"], "input": message, "handoffs": [], "tool_calls": []})
     entry = trace[-1]
     for _turn in range(MAX_MODEL_TURNS):
         try:
-            model_message = await request_model(messages, [_delegate_tool(available)] if available else [], profile)
+            tools = _tool_definitions(selected, available)
+            model_message = await request_model(messages, tools, profile)
         except httpx.HTTPError as exc:
             raise HTTPException(502, "Agent model request failed; check provider configuration") from exc
         tool_calls = model_message.get("tool_calls") or []
@@ -186,27 +258,32 @@ async def _run_agent(
             return output
         messages.append({"role": "assistant", "content": model_message.get("content"), "tool_calls": tool_calls})
         for tool_call in tool_calls:
-            budget["handoffs"] += 1
-            if budget["handoffs"] > MAX_HANDOFFS_PER_RUN:
-                raise HTTPException(409, f"Agent handoff limit ({MAX_HANDOFFS_PER_RUN}) reached")
+            budget["tool_calls"] += 1
+            if budget["tool_calls"] > MAX_TOOL_CALLS_PER_RUN:
+                raise HTTPException(409, f"Tool call limit ({MAX_TOOL_CALLS_PER_RUN}) reached")
             function = tool_call.get("function", {})
-            if function.get("name") != "delegate_to_agent":
-                raise HTTPException(502, "The model requested an unsupported agent tool")
+            name = str(function.get("name", ""))
             try:
                 arguments = json.loads(function.get("arguments", "{}"))
-                child_id = arguments["agent_id"]
-                task = str(arguments["task"]).strip()
-            except (ValueError, KeyError, TypeError) as exc:
-                raise HTTPException(502, "The model returned an invalid agent handoff") from exc
-            child = next((item for item in available if item["id"] == child_id), None)
-            if child is None or not task or len(task) > 10_000:
-                raise HTTPException(403, "Agent handoff target is unavailable or not active")
+                if not isinstance(arguments, dict):
+                    raise ValueError("tool input must be an object")
+            except (ValueError, TypeError) as exc:
+                raise HTTPException(502, "The model returned invalid tool input") from exc
+            if name not in selected:
+                raise HTTPException(403, "The requested tool is not enabled for this agent")
+            if name == "delegate_to_agent":
+                budget["handoffs"] = budget.get("handoffs", 0) + 1
+                if budget["handoffs"] > MAX_HANDOFFS_PER_RUN:
+                    raise HTTPException(409, f"Agent handoff limit ({MAX_HANDOFFS_PER_RUN}) reached")
             try:
-                result = await _run_agent(db, tenant, child, task, (*stack, agent_id), trace, budget)
+                result = await _dispatch_tool(name, arguments, db=db, tenant=tenant, profile=profile, request=request, stack=(*stack, agent_id), trace=trace, budget=budget)
             except HTTPException as exc:
-                result = f"Handoff failed ({exc.status_code}): {exc.detail}"
-            entry["handoffs"].append({"agent_id": child_id, "agent_name": child["name"], "task": task, "result": result})
-            messages.append({"role": "tool", "tool_call_id": tool_call.get("id", ""), "content": result})
+                result = {"error": exc.detail}
+            entry["tool_calls"].append({"tool": name, "input": arguments, "output": result})
+            if name == "delegate_to_agent":
+                child = _profile(db, tenant, str(arguments.get("agent_id", "")))
+                entry["handoffs"].append({"agent_id": child["id"], "agent_name": child["name"], "task": str(arguments.get("task", "")), "result": result})
+            messages.append({"role": "tool", "tool_call_id": tool_call.get("id", ""), "content": json.dumps(result) if not isinstance(result, str) else result})
     raise HTTPException(502, f"Agent exceeded the maximum of {MAX_MODEL_TURNS} model turns")
 
 
@@ -221,7 +298,7 @@ async def run_agent(
         if profile.get("config", {}).get("status") != "active":
             raise HTTPException(409, "Activate this agent profile before running it")
         trace: list[dict[str, Any]] = []
-        output = await _run_agent(db, tenant, profile, request.message, (), trace, {"handoffs": 0})
+        output = await _run_agent(db, tenant, profile, request.message, (), trace, {"handoffs": 0, "tool_calls": 0}, request)
         run = {
             "id": str(uuid.uuid4()),
             "agent_id": agent_id,
