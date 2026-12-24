@@ -15,7 +15,8 @@ from pydantic import BaseModel, Field
 
 from agent_platform.api.auth import require_demo_tenant, require_workflow_service_tenant
 from agent_platform.api.gateway import call_custom_tool
-from agent_platform.api.studio import _memory_call, qdrant, vectors
+from agent_platform.api.studio import _memory_call, vectors, _configured_vector_store
+from agent_platform.api import vector_store
 from agent_platform.config import settings
 
 router = APIRouter(prefix="/api/v1/agents", tags=["agents"])
@@ -224,18 +225,9 @@ async def _dispatch_tool(
             raise HTTPException(422, "Knowledge query must be 1 to 4000 characters")
         try:
             query_vector = (await vectors([query_text]))[0]
-            found = await qdrant("POST", f"/collections/{settings.qdrant_collection}/points/query", {
-                "query": query_vector,
-                "limit": 5,
-                "with_payload": True,
-                "filter": {"must": [
-                    {"key": "tenant", "match": {"value": tenant}},
-                    {"key": "model", "match": {"value": settings.embedding_model}},
-                ]},
-            })
-            return found.get("result", {}).get("points", [])
+            return await vector_store.query(_configured_vector_store(tenant), tenant=tenant, model=settings.embedding_model, vector=query_vector)
         except (httpx.HTTPError, ValueError, KeyError) as exc:
-            raise HTTPException(502, "Knowledge search failed; check Qdrant and embedding configuration") from exc
+            raise HTTPException(502, "Knowledge search failed; check vector store and embedding configuration") from exc
     custom_tool = next((tool for tool in _custom_tools(db, tenant) if tool["id"] == name), None)
     if custom_tool:
         return await call_custom_tool(custom_tool, arguments)

@@ -18,9 +18,7 @@ class Settings(BaseSettings):
     embedding_base_url: str = "https://api.openai.com/v1"
     embedding_api_key: SecretStr = SecretStr("")
     embedding_model: str = ""
-    qdrant_url: str = "http://127.0.0.1:6333"
-    qdrant_api_key: SecretStr = SecretStr("")
-    qdrant_collection: str = "platform_knowledge"
+    pinecone_api_key: SecretStr = SecretStr("")
     memory_base_url: str = "http://127.0.0.1:8002"
     memory_api_key: SecretStr = SecretStr("")
     memory_gateway_key: SecretStr = SecretStr("")

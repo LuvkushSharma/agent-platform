@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, field_validator
 from agent_platform.api.auth import require_demo_tenant
 from agent_platform.api.credential_vault import encrypt_credential
 from agent_platform.api.studio import _service_reachable
+from agent_platform.api import vector_store
 from agent_platform.config import settings
 
 router = APIRouter(prefix="/api/v1/gateway", tags=["tool gateway"])
@@ -95,17 +96,15 @@ def validate_input_schema(schema: dict[str, object]) -> None:
 async def list_tools(tenant: str = Depends(require_demo_tenant)) -> list[dict[str, object]]:
     """List built-ins and whether this server can currently execute them."""
     memory_url = settings.memory_base_url.rstrip("/") + "/ready"
-    qdrant_url = settings.qdrant_url.rstrip("/") + "/"
-    memory_reachable, qdrant_reachable = await asyncio.gather(
-        _service_reachable(memory_url), _service_reachable(qdrant_url)
-    )
+    memory_reachable = await _service_reachable(memory_url)
     memory_available = bool(settings.memory_api_key.get_secret_value()) and memory_reachable
-    knowledge_available = (
-        bool(settings.embedding_api_key.get_secret_value())
-        and bool(settings.embedding_model)
-        and bool(settings.qdrant_url)
-        and qdrant_reachable
-    )
+    vector_config = vector_store.get_config(tenant)
+    try:
+        await vector_store.check_connection(vector_config) if vector_config else None
+        vector_reachable = bool(vector_config)
+    except HTTPException:
+        vector_reachable = False
+    knowledge_available = bool(settings.embedding_api_key.get_secret_value()) and bool(settings.embedding_model) and vector_reachable
     builtins = [
         {
             "id": "delegate_to_agent",
@@ -126,7 +125,7 @@ async def list_tools(tenant: str = Depends(require_demo_tenant)) -> list[dict[st
             "name": "Search knowledge base",
             "description": "Retrieve relevant tenant-scoped passages from indexed documents.",
             "available": knowledge_available,
-            "reason": None if knowledge_available else "Configure embedding credentials/model and start Qdrant.",
+            "reason": None if knowledge_available else "Configure embeddings and connect a Knowledge database in Settings.",
         },
     ]
     from agent_platform.api.studio import database

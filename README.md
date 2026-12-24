@@ -1,6 +1,6 @@
 # Northstar Agent Platform
 
-Northstar is a local-first workspace for creating AI agents, connecting tools, building durable workflows, indexing a private knowledge base, and storing long-term agent memory. This repository owns the browser-facing API, local account sessions, tenant identity, and calls to the internal services. The console never connects directly to Temporal, Qdrant, or Agentic Memory.
+Northstar is a local-first workspace for creating AI agents, connecting tools, building durable workflows, indexing a private knowledge base, and storing long-term agent memory. This repository owns the browser-facing API, local account sessions, tenant identity, and calls to the internal services. The console never connects directly to Temporal, a Knowledge database, or Agentic Memory.
 
 ## Architecture
 
@@ -12,10 +12,10 @@ flowchart LR
   TW[Temporal worker] -->|Poll task queue| T
   TW -->|Agent/model activities| P
   P -->|Configured embedding model| E[Embedding provider]
-  P -->|Tenant-filtered vectors and text chunks| Q[Qdrant :6333]
+  P -->|Provider adapter · tenant-filtered vectors| Q[Workspace Knowledge database<br/>Pinecone or Qdrant]
   P -->|Private API key + tenant routing| M[Agentic Memory API :8002]
   MW[Memory extraction worker] -->|LLM and embeddings| E
-  MW -->|Episode and memory vectors| Q
+  MW -->|Episode records and memory vectors| M
   P -->|Approved agent HTTP tools| X[External APIs]
 ```
 
@@ -28,9 +28,9 @@ flowchart LR
 | `workflow-management-service` | Versioned workflow definitions, schedules, Temporal run access, graph validation and workflow activities | `http://127.0.0.1:8000` |
 | Temporal | Durable workflow state, timers and execution history | `localhost:7233` (UI `localhost:8233`) |
 | `agentic-memory` | Tenant-scoped episodes, extracted memories, retrieval and background extraction in its own SQLite or PostgreSQL/pgvector database | `http://127.0.0.1:8002` |
-| Qdrant | Tenant-filtered vectors and source text for Knowledge documents | `http://127.0.0.1:6333` |
+| Pinecone or Qdrant | Tenant-filtered vectors and source text for Knowledge documents | Configured per workspace in Settings |
 
-Knowledge and Memory have different jobs. Knowledge indexes documents you provide and returns source passages. Memory captures episodes and extracts user- or agent-specific facts over time. Knowledge uses Qdrant for document vectors. Agentic Memory stores memory vectors beside its records in SQLite for local development or PostgreSQL with pgvector for a hosted database.
+Knowledge and Memory have different jobs. Knowledge indexes documents you provide and returns source passages through a workspace-selected Pinecone or Qdrant adapter. Memory captures episodes and extracts user- or agent-specific facts over time. Agentic Memory stores memory vectors beside its records in SQLite for local development or PostgreSQL with pgvector for a hosted database.
 
 ## What you can do
 
@@ -46,9 +46,7 @@ Knowledge and Memory have different jobs. Knowledge indexes documents you provid
 
 This is a local development setup. The account database, service databases and local secret files are not production identity or production storage. Keep `.env` files private and do not publish them.
 
-### 1. Start Qdrant and Temporal
-
-Start Qdrant using your local installation or Qdrant Cloud. For Qdrant Cloud, set the cluster HTTPS URL and its **Database API key** in `agent-platform/.env`; a Cloud Management key is not the database key.
+### 1. Start Temporal
 
 Start Temporal in a terminal. Install the Temporal CLI first if needed:
 
@@ -100,7 +98,7 @@ python -m pip install -e '.[dev]'
 cp -n .env.example .env
 ```
 
-Set `PLATFORM_SESSION_SIGNING_KEY` to a random value at least 32 characters long. Set the workflow service token as above. To use Knowledge, set `EMBEDDING_BASE_URL`, `EMBEDDING_API_KEY`, `EMBEDDING_MODEL`, `QDRANT_URL`, and (for an authenticated cluster) `QDRANT_API_KEY`. The embedding endpoint must support the OpenAI-compatible `/embeddings` API. To run agents and AI workflow steps, configure a model provider, for example `STUDIO_LLM_BASE_URL`, `STUDIO_LLM_API_KEY` and `STUDIO_LLM_MODEL`. Agent profiles can also use server-configured OpenRouter or Google credentials.
+Set `PLATFORM_SESSION_SIGNING_KEY` to a random value at least 32 characters long. Set the workflow service token as above. To use Knowledge, configure `EMBEDDING_BASE_URL`, `EMBEDDING_API_KEY`, and `EMBEDDING_MODEL`; the embedding endpoint must support the OpenAI-compatible `/embeddings` API. Sign in and choose Pinecone or Qdrant under **Settings → Choose a vector store**. Each workspace saves its provider endpoint, index/collection, and API key; the API key is encrypted using `PLATFORM_CREDENTIAL_ENCRYPTION_KEY` and never returned to the browser. `PINECONE_API_KEY` is an optional server-side fallback when saving a Pinecone connection. To run agents and AI workflow steps, configure a model provider, for example `STUDIO_LLM_BASE_URL`, `STUDIO_LLM_API_KEY` and `STUDIO_LLM_MODEL`. Agent profiles can also use server-configured OpenRouter or Google credentials.
 
 ```bash
 python -m uvicorn agent_platform.main:app --reload --port 8001
@@ -121,9 +119,9 @@ Open [http://127.0.0.1:5173](http://127.0.0.1:5173). The console calls only the 
 
 ## Knowledge base
 
-Open **Knowledge** after signing in. The setup indicator reports whether the embedding provider is configured and Qdrant is reachable. Add a UTF-8 text, Markdown or CSV file (up to 200 KB in the browser) or paste text, then choose **Index document**. Northstar divides the text into overlapping sections, creates embeddings on the configured provider, and stores vectors and source text in Qdrant with tenant and document identifiers. Search returns ranked passages with source name, chunk number and similarity score. Use the document library to remove a source and its matching Qdrant points.
+Open **Settings** and choose a vector store before opening **Knowledge**. Pinecone uses the index host URL, index name, and API key; Qdrant uses its URL, collection name, and optional API key. The setup check validates the connection. Add a UTF-8 text, Markdown or CSV file (up to 200 KB in the browser) or paste text, then choose **Index document**. Northstar divides the text into overlapping sections, creates embeddings on the configured embedding provider, and stores vectors and source text in the selected vector store with tenant and document identifiers. Search returns ranked passages with source name, chunk number and similarity score. Use the document library to remove a source and its matching vectors. Switching stores does not copy existing vectors; re-index documents after changing providers.
 
-The `/api/v1/knowledge/search` endpoint filters results by the authenticated tenant and embedding model. Agent profiles can select `search_knowledge` in Gateway; the agent tool uses the same tenant isolation. Changing embedding models requires re-indexing documents. Review your embedding provider's retention and data-use terms before indexing sensitive material.
+The `/api/v1/knowledge/search` endpoint filters results by the authenticated tenant and embedding model. Agent profiles can select `search_knowledge` in Gateway; the agent tool uses the same tenant isolation. Vector store adapters implement one shared contract for connection checks, upserts, filtered queries, and document deletion; provider-specific HTTP details stay in the Qdrant and Pinecone adapters. Adding another provider means implementing that contract and registering its adapter, without changing Knowledge routes. Changing embedding models or stores requires re-indexing documents. Review your embedding and vector store providers' retention and data-use terms before indexing sensitive material.
 
 ## Workflow actions and execution notes
 

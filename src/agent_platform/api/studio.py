@@ -1,4 +1,4 @@
-"""Studio resources, model-assisted planning and Qdrant knowledge retrieval."""
+"""Studio resources, model-assisted planning, and tenant-scoped knowledge retrieval."""
 import json
 import sqlite3
 import uuid
@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from agent_platform.api.auth import require_demo_tenant
 from agent_platform.api.workflows import _forward, WorkflowCreate
 from agent_platform.config import settings
+from agent_platform.api import vector_store
 
 router = APIRouter(prefix='/api/v1', tags=['studio'])
 CATALOG = [
@@ -118,11 +119,37 @@ async def vectors(texts):
         response.raise_for_status()
         return [row['embedding'] for row in sorted(response.json()['data'], key=lambda row: row['index'])]
 
-async def qdrant(method, path, body=None):
-    async with httpx.AsyncClient(timeout=30) as client:
-        response = await client.request(method, settings.qdrant_url.rstrip('/')+path, json=body, headers={'api-key':settings.qdrant_api_key.get_secret_value()} if settings.qdrant_api_key.get_secret_value() else {})
-        response.raise_for_status()
-        return response.json()
+def _configured_vector_store(tenant: str) -> dict[str, str]:
+    config = vector_store.get_config(tenant)
+    if not config:
+        raise HTTPException(503, 'Choose and connect a Knowledge database in Settings before using Knowledge')
+    return config
+
+
+@router.get('/vector-store')
+async def vector_store_status(tenant: str = Depends(require_demo_tenant)):
+    public = vector_store.public_config(tenant)
+    if not public['configured']:
+        return {**public, 'connected': False}
+    try:
+        config = _configured_vector_store(tenant)
+        await vector_store.check_connection(config)
+        return {**public, 'connected': True}
+    except HTTPException:
+        return {**public, 'connected': False}
+
+
+@router.put('/vector-store')
+async def configure_vector_store(body: vector_store.VectorStoreInput, tenant: str = Depends(require_demo_tenant)):
+    api_key = body.api_key or (settings.pinecone_api_key.get_secret_value() if body.provider == 'pinecone' else '')
+    if body.provider == 'pinecone' and not api_key:
+        raise HTTPException(422, 'Enter the vector store API key')
+    if len(api_key) > 4096:
+        raise HTTPException(422, 'The vector store API key is too long')
+    candidate = {'provider': body.provider, 'endpoint': body.endpoint, 'index': body.index, 'api_key': api_key}
+    await vector_store.check_connection(candidate)
+    vector_store.save_config(tenant, body, api_key)
+    return {**vector_store.public_config(tenant), 'connected': True}
 
 @router.post('/knowledge/documents', status_code=201)
 async def upload(body: Document, tenant: str = Depends(require_demo_tenant)):
@@ -135,13 +162,8 @@ async def upload(body: Document, tenant: str = Depends(require_demo_tenant)):
     document_id = str(uuid.uuid4())
     try:
         embedded = await vectors(chunks)
-        collection = settings.qdrant_collection
-        try: await qdrant('GET', '/collections/'+collection)
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code != 404: raise
-            await qdrant('PUT', '/collections/'+collection, {'vectors':{'size':len(embedded[0]), 'distance':'Cosine'}})
-        await qdrant('PUT', '/collections/'+collection+'/points?wait=true', {'points':[{'id':str(uuid.uuid4()),'vector':vector,'payload':{'tenant':tenant,'document_id':document_id,'source':body.name,'chunk':index,'text':chunk,'model':settings.embedding_model}} for index,(chunk,vector) in enumerate(zip(chunks,embedded, strict=True))]})
-    except (httpx.HTTPError, ValueError, KeyError) as exc: raise HTTPException(502, 'Knowledge indexing failed. Check Qdrant and embedding provider configuration.') from exc
+        await vector_store.upsert(_configured_vector_store(tenant), tenant=tenant, model=settings.embedding_model, chunks=chunks, vectors=embedded, document_id=document_id, source=body.name.strip())
+    except (httpx.HTTPError, ValueError, KeyError) as exc: raise HTTPException(502, 'Knowledge indexing failed. Check the connected Knowledge database and embedding provider configuration.') from exc
     return persist('documents', tenant, {'name':body.name.strip(),'config':{'document_id':document_id,'chunks':len(chunks),'text':normalized_text,'embedding_model':settings.embedding_model}})
 
 
@@ -159,14 +181,9 @@ async def delete_document(resource_id: str, tenant: str = Depends(require_demo_t
         document_id = document.get('config', {}).get('document_id')
     try:
         if document_id:
-            await qdrant('POST', '/collections/' + settings.qdrant_collection + '/points/delete?wait=true', {
-                'filter': {'must': [
-                    {'key': 'tenant', 'match': {'value': tenant}},
-                    {'key': 'document_id', 'match': {'value': document_id}},
-                ]},
-            })
+            await vector_store.delete_document(_configured_vector_store(tenant), tenant=tenant, document_id=document_id)
     except httpx.HTTPError as exc:
-        raise HTTPException(502, 'Could not remove the indexed document. Check Qdrant and retry.') from exc
+        raise HTTPException(502, 'Could not remove the indexed document. Check the connected Knowledge database and retry.') from exc
     with database() as db:
         db.execute(
             "DELETE FROM resources WHERE id=? AND tenant=? AND kind='documents'",
@@ -178,9 +195,31 @@ async def delete_document(resource_id: str, tenant: str = Depends(require_demo_t
 async def search(body: Search, tenant: str = Depends(require_demo_tenant)):
     try:
         query = (await vectors([body.query]))[0]
-        result = await qdrant('POST', '/collections/'+settings.qdrant_collection+'/points/query', {'query':query,'limit':5,'with_payload':True,'filter':{'must':[{'key':'tenant','match':{'value':tenant}}, {'key':'model','match':{'value':settings.embedding_model}}]}})
-        return result['result']['points']
-    except (httpx.HTTPError, ValueError, KeyError) as exc: raise HTTPException(502, 'Knowledge search failed. Check the vector store and embedding provider.') from exc
+        return await vector_store.query(_configured_vector_store(tenant), tenant=tenant, model=settings.embedding_model, vector=query)
+    except (httpx.HTTPError, ValueError, KeyError) as exc: raise HTTPException(502, 'Knowledge search failed. Check the Knowledge database and embedding provider.') from exc
+
+
+@router.post('/knowledge/reindex')
+async def reindex_knowledge(tenant: str = Depends(require_demo_tenant)):
+    """Re-embed saved tenant documents into the currently selected Knowledge database."""
+    config = _configured_vector_store(tenant)
+    with database() as db:
+        rows = db.execute("SELECT body FROM resources WHERE tenant=? AND kind='documents' ORDER BY rowid", (tenant,)).fetchall()
+    documents = [json.loads(row[0]) for row in rows]
+    if not documents:
+        return {"reindexed": 0}
+    for document in documents:
+        text = str(document.get('config', {}).get('text', '')).strip()
+        document_id = str(document.get('config', {}).get('document_id', ''))
+        if not text or not document_id:
+            raise HTTPException(409, "A saved document is missing its source text and cannot be re-indexed")
+        chunks = [text[start:start + 1200] for start in range(0, len(text), 1000)]
+        try:
+            embedded = await vectors(chunks)
+            await vector_store.upsert(config, tenant=tenant, model=settings.embedding_model, chunks=chunks, vectors=embedded, document_id=document_id, source=str(document['name']))
+        except httpx.HTTPError as exc:
+            raise HTTPException(502, "Re-indexing stopped. Check the embedding provider and vector index dimension, then retry.") from exc
+    return {"reindexed": len(documents)}
 
 async def _service_reachable(url: str, bearer_token: str | None = None) -> bool:
     try:
@@ -194,19 +233,23 @@ async def _service_reachable(url: str, bearer_token: str | None = None) -> bool:
 
 @router.get('/connections')
 async def connections(tenant: str = Depends(require_demo_tenant)):
-    workflow, memory, worker, qdrant = await asyncio.gather(
+    workflow, memory, worker = await asyncio.gather(
         _service_reachable(settings.workflow_management_base_url.rstrip('/') + '/health'),
         _service_reachable(settings.memory_base_url.rstrip('/') + '/ready'),
         _service_reachable(settings.memory_worker_metrics_url, settings.memory_worker_metrics_token.get_secret_value()),
-        _service_reachable(settings.qdrant_url.rstrip('/') + '/'),
     )
+    vector_config = vector_store.public_config(tenant)
+    try:
+        vector_connection = await vector_store.check_connection(_configured_vector_store(tenant)) if vector_config['configured'] else None
+        vector_reachable = vector_connection is None and bool(vector_config['configured'])
+    except HTTPException:
+        vector_reachable = False
     return {
         'planner_configured': bool(settings.studio_llm_api_key.get_secret_value()),
         'planner_model': settings.studio_llm_model if settings.studio_llm_api_key.get_secret_value() else None,
         'embeddings_configured': bool(settings.embedding_api_key.get_secret_value() and settings.embedding_model),
         'embedding_model': settings.embedding_model or None,
-        'qdrant_url': settings.qdrant_url,
-        'qdrant_reachable': qdrant,
+        'vector_store': {**vector_config, 'connected': vector_reachable},
         'workflow_reachable': workflow,
         'memory_url': settings.memory_base_url,
         'memory_reachable': memory,
