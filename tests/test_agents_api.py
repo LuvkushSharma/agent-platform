@@ -6,8 +6,10 @@ from fastapi.testclient import TestClient
 from fastapi import HTTPException
 from pydantic import SecretStr
 import pytest
+from cryptography.fernet import Fernet
 
 from agent_platform.api import agents as runtime
+from agent_platform.api.credential_vault import decrypt_credential
 from agent_platform.api import studio as knowledge
 from agent_platform.api.auth import issue_session
 from agent_platform.config import settings
@@ -186,6 +188,28 @@ def test_custom_tool_secret_reference_must_be_operator_allowlisted(monkeypatch, 
         })
     assert response.status_code == 422
     assert "PLATFORM_TOOL_SECRET_ENV_ALLOWLIST" in response.json()["detail"]
+
+
+def test_custom_tool_secret_is_encrypted_at_rest_and_never_returned(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    secret = "user-provided-example-bearer-token"
+    monkeypatch.setattr(settings, "platform_credential_encryption_key", SecretStr(Fernet.generate_key().decode("ascii")))
+    with TestClient(app) as client:
+        response = client.post("/api/v1/gateway/tools", headers=_auth_headers(), json={
+            "name": "Private shipment lookup",
+            "description": "Find a shipment by its reference number.",
+            "method": "GET",
+            "url": "https://shipping.example.test/api/search",
+            "auth_secret": secret,
+        })
+    assert response.status_code == 201
+    assert secret not in response.text
+    with knowledge.database() as db:
+        saved = db.execute("SELECT body FROM resources WHERE id=?", (response.json()["id"],)).fetchone()[0]
+    assert secret not in saved
+    assert "auth_secret_encrypted" in saved
+    encrypted = json.loads(saved)["config"]["auth_secret_encrypted"]
+    assert decrypt_credential(encrypted) == secret
 
 
 def test_agent_can_call_selected_custom_http_tool(monkeypatch, tmp_path):

@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from agent_platform.api.auth import require_demo_tenant
+from agent_platform.api.credential_vault import encrypt_credential
 from agent_platform.api.studio import _service_reachable
 from agent_platform.config import settings
 
@@ -33,6 +34,7 @@ class HttpToolCreate(BaseModel):
     input_schema: dict[str, object] = Field(default_factory=lambda: {"type": "object", "properties": {}, "required": []})
     auth_header: str = Field(default="Authorization", min_length=1, max_length=100)
     auth_env_var: str | None = Field(default=None, max_length=100)
+    auth_secret: str | None = Field(default=None, max_length=4096, repr=False)
     auth_prefix: str = Field(default="Bearer ", max_length=40)
 
     @field_validator("auth_env_var")
@@ -50,6 +52,18 @@ class HttpToolCreate(BaseModel):
         if normalized not in supported:
             raise ValueError("Use a standard prefix (Bearer, Token, ApiKey or Basic); store credentials in an approved environment variable")
         return supported[normalized]
+
+    @field_validator("auth_secret")
+    @classmethod
+    def valid_secret_value(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            return None
+        if any(char in value for char in "\r\n\x00"):
+            raise ValueError("Credential cannot contain line breaks or null characters")
+        return value
 
 
 def validate_endpoint(url: str) -> None:
@@ -124,11 +138,15 @@ async def list_tools(tenant: str = Depends(require_demo_tenant)) -> list[dict[st
         tool = json.loads(raw)
         config = tool["config"]
         reference = config.get("auth_env_var")
+        encrypted = config.get("auth_secret_encrypted")
         approved = not reference or reference in allowed_tool_secret_env()
-        ready = approved and (not reference or bool(os.environ.get(reference)))
+        encryption_ready = not encrypted or bool(settings.platform_credential_encryption_key.get_secret_value())
+        ready = approved and encryption_ready and (bool(encrypted) or not reference or bool(os.environ.get(reference)))
         if reference and not approved:
             reason = f"An operator must add {reference} to PLATFORM_TOOL_SECRET_ENV_ALLOWLIST."
-        elif reference and not os.environ.get(reference):
+        elif encrypted and not encryption_ready:
+            reason = "Set PLATFORM_CREDENTIAL_ENCRYPTION_KEY in the platform environment."
+        elif reference and not encrypted and not os.environ.get(reference):
             reason = f"Set {reference} in the platform backend environment and restart it."
         else:
             reason = None
@@ -137,7 +155,7 @@ async def list_tools(tenant: str = Depends(require_demo_tenant)) -> list[dict[st
             "available": ready,
             "reason": reason,
             "custom": True, "method": config["method"], "url": config["url"],
-            "auth_env_var": reference,
+            "credential_configured": bool(encrypted or (reference and os.environ.get(reference))),
         })
     return [*builtins, *custom]
 
@@ -158,9 +176,16 @@ def create_tool(body: HttpToolCreate, tenant: str = Depends(require_demo_tenant)
         "host", "content-length", "transfer-encoding", "connection", "proxy-authorization", "cookie"
     }:
         raise HTTPException(422, "Auth header must be a valid HTTP header name")
-    config = body.model_dump()
+    if body.auth_secret and body.auth_env_var:
+        raise HTTPException(422, "Choose a saved credential or an environment reference, not both")
+    config = body.model_dump(exclude={"auth_secret"})
+    if body.auth_secret:
+        config["auth_secret_encrypted"] = encrypt_credential(body.auth_secret)
     tool_id = "custom_" + uuid.uuid4().hex[:20]
-    return persist("gateway_tools", tenant, {"id": tool_id, "name": body.name, "config": config})
+    created = persist("gateway_tools", tenant, {"id": tool_id, "name": body.name, "config": config})
+    created["config"].pop("auth_secret_encrypted", None)
+    created["credential_configured"] = bool(body.auth_secret or body.auth_env_var)
+    return created
 
 
 @router.delete("/tools/{tool_id}", status_code=204)
@@ -212,7 +237,13 @@ async def call_custom_tool(tool: dict[str, object], arguments: dict[str, object]
             raise HTTPException(403, "Tool endpoint resolves to a non-public address")
     headers = {"Accept": "application/json"}
     reference = config.get("auth_env_var")
-    if reference:
+    encrypted = config.get("auth_secret_encrypted")
+    if encrypted:
+        from agent_platform.api.credential_vault import decrypt_credential
+
+        secret = decrypt_credential(str(encrypted))
+        headers[str(config["auth_header"])] = str(config.get("auth_prefix", "")) + secret
+    elif reference:
         secret = os.environ.get(str(reference))
         if not secret:
             raise HTTPException(503, f"Set {reference} in the platform backend environment and restart it")
