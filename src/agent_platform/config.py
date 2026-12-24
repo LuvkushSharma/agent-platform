@@ -25,9 +25,10 @@ class Settings(BaseSettings):
     memory_api_key: SecretStr = SecretStr("")
     memory_gateway_key: SecretStr = SecretStr("")
     memory_worker_metrics_url: str = "http://127.0.0.1:8003/metrics"
+    memory_worker_metrics_token: SecretStr = SecretStr("")
+    platform_tool_secret_env_allowlist: str = ""
     app_env: str = "local"
     app_name: str = "Agent Platform API"
-    platform_demo_api_key: SecretStr = SecretStr("")
     platform_demo_tenant_id: str = "demo"
     platform_local_email: str = ""
     platform_local_password: SecretStr = SecretStr("")

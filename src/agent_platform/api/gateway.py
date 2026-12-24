@@ -20,6 +20,11 @@ from agent_platform.config import settings
 router = APIRouter(prefix="/api/v1/gateway", tags=["tool gateway"])
 
 
+def allowed_tool_secret_env() -> set[str]:
+    """Return environment variables explicitly approved for outbound tool auth."""
+    return {name.strip() for name in settings.platform_tool_secret_env_allowlist.split(",") if name.strip()}
+
+
 class HttpToolCreate(BaseModel):
     name: str = Field(min_length=2, max_length=80)
     description: str = Field(min_length=8, max_length=1000)
@@ -36,6 +41,15 @@ class HttpToolCreate(BaseModel):
         if value and not re.fullmatch(r"[A-Z][A-Z0-9_]{1,99}", value):
             raise ValueError("Use an uppercase environment variable name, such as INVENTORY_API_KEY")
         return value
+
+    @field_validator("auth_prefix")
+    @classmethod
+    def valid_non_secret_prefix(cls, value: str) -> str:
+        supported = {"": "", "bearer": "Bearer ", "token": "Token ", "apikey": "ApiKey ", "basic": "Basic "}
+        normalized = value.strip().casefold()
+        if normalized not in supported:
+            raise ValueError("Use a standard prefix (Bearer, Token, ApiKey or Basic); store credentials in an approved environment variable")
+        return supported[normalized]
 
 
 def validate_endpoint(url: str) -> None:
@@ -110,11 +124,18 @@ async def list_tools(tenant: str = Depends(require_demo_tenant)) -> list[dict[st
         tool = json.loads(raw)
         config = tool["config"]
         reference = config.get("auth_env_var")
-        ready = not reference or bool(os.environ.get(reference))
+        approved = not reference or reference in allowed_tool_secret_env()
+        ready = approved and (not reference or bool(os.environ.get(reference)))
+        if reference and not approved:
+            reason = f"An operator must add {reference} to PLATFORM_TOOL_SECRET_ENV_ALLOWLIST."
+        elif reference and not os.environ.get(reference):
+            reason = f"Set {reference} in the platform backend environment and restart it."
+        else:
+            reason = None
         custom.append({
             "id": tool["id"], "name": tool["name"], "description": config["description"],
             "available": ready,
-            "reason": None if ready else f"Set {reference} in the platform backend environment and restart it.",
+            "reason": reason,
             "custom": True, "method": config["method"], "url": config["url"],
             "auth_env_var": reference,
         })
@@ -128,7 +149,14 @@ def create_tool(body: HttpToolCreate, tenant: str = Depends(require_demo_tenant)
 
     validate_endpoint(body.url)
     validate_input_schema(body.input_schema)
-    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,99}", body.auth_header):
+    if body.auth_env_var and body.auth_env_var not in allowed_tool_secret_env():
+        raise HTTPException(
+            422,
+            f"{body.auth_env_var} is not approved. Add its name to PLATFORM_TOOL_SECRET_ENV_ALLOWLIST, then restart the platform API.",
+        )
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,99}", body.auth_header) or body.auth_header.casefold() in {
+        "host", "content-length", "transfer-encoding", "connection", "proxy-authorization", "cookie"
+    }:
         raise HTTPException(422, "Auth header must be a valid HTTP header name")
     config = body.model_dump()
     tool_id = "custom_" + uuid.uuid4().hex[:20]

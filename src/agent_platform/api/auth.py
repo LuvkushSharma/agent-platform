@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import sqlite3
 import time
@@ -157,19 +158,13 @@ def login(request: LoginRequest) -> dict[str, object]:
 
 
 def require_demo_tenant(authorization: str | None = Header(default=None)) -> str:
-    """Authenticate a signed local session, with the old demo key as fallback."""
+    """Authenticate a signed local user session and return its signed tenant."""
     if settings.app_env != "local":
         raise HTTPException(status_code=503, detail="Local authentication is disabled")
     provided = authorization.removeprefix("Bearer ") if authorization and authorization.startswith("Bearer ") else ""
     if provided:
-        try:
-            _email, tenant_id = verify_session(provided)
-            return tenant_id
-        except HTTPException:
-            # Temporary compatibility for existing local console users.
-            expected = settings.platform_demo_api_key.get_secret_value()
-            if expected and secrets.compare_digest(provided, expected):
-                return settings.platform_demo_tenant_id
+        _email, tenant_id = verify_session(provided)
+        return tenant_id
     raise _UNAUTHORIZED
 
 
@@ -180,9 +175,11 @@ def require_workflow_service_tenant(
     """Authenticate internal Temporal activities and preserve the tenant scope."""
     expected = settings.workflow_management_service_token.get_secret_value()
     provided = authorization.removeprefix("Bearer ") if authorization and authorization.startswith("Bearer ") else ""
-    if not expected or not provided or not secrets.compare_digest(provided, expected):
+    if len(expected) < 32:
+        raise HTTPException(503, "Workflow service authentication needs a 32-character or longer token")
+    if not provided or not secrets.compare_digest(provided, expected):
         raise _UNAUTHORIZED
-    if not x_tenant_id or len(x_tenant_id) > 200 or any(char in x_tenant_id for char in "\r\n"):
+    if not x_tenant_id or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", x_tenant_id):
         raise HTTPException(400, "A valid X-Tenant-ID header is required")
     return x_tenant_id
 

@@ -135,7 +135,11 @@ Python/Node workflow code runs in a time-limited child process on the worker. Th
 
 ## Authentication and secrets
 
-The local signup/login API issues a signed short-lived bearer session. Tenant identity comes from the signed session, not a browser-provided tenant ID. Internal workflow and memory credentials stay in backend environment variables. Never commit `.env`, paste a provider key into the browser, or save a raw secret in a workflow or tool definition.
+The local signup/login API issues a signed short-lived bearer session. Every workspace API route requires that session; the internal agent and workflow callbacks require the separate shared workflow service token plus a validated tenant header. Health probes are the only intentionally unauthenticated routes. Tenant identity comes from the signed session, not a browser-provided tenant ID. Signup and login are public entry points only in local mode, and are rate limited per client process.
+
+The word **Bearer** in Gateway is only the standard HTTP authorization prefix. It is not the credential. Put the actual custom-tool secret in the platform backend environment, then add only its environment variable name to `PLATFORM_TOOL_SECRET_ENV_ALLOWLIST`. The browser never submits or receives the secret. For example, `SHIPMENTS_API_KEY=...` and `PLATFORM_TOOL_SECRET_ENV_ALLOWLIST=SHIPMENTS_API_KEY` belong in the private backend `.env`; the tool definition stores only the reference. Use HTTPS for external tool endpoints.
+
+This repository currently provides local account authentication, not production identity. Local accounts and signed sessions are disabled outside `APP_ENV=local`; changing the mode does not turn this into production-ready signup. Before public deployment, add a production identity provider, TLS at the ingress, shared rate limiting, managed secret storage, secure cookie/session strategy or equivalent, backups, and a deployment security review. No system can be guaranteed “hack proof.” Never commit `.env`, paste a provider key into the browser, or save a raw secret in a workflow or tool definition.
 
 ## Checks
 

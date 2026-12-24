@@ -182,10 +182,11 @@ async def search(body: Search, tenant: str = Depends(require_demo_tenant)):
         return result['result']['points']
     except (httpx.HTTPError, ValueError, KeyError) as exc: raise HTTPException(502, 'Knowledge search failed. Check the vector store and embedding provider.') from exc
 
-async def _service_reachable(url: str) -> bool:
+async def _service_reachable(url: str, bearer_token: str | None = None) -> bool:
     try:
         async with httpx.AsyncClient(timeout=2) as client:
-            response = await client.get(url)
+            headers = {"Authorization": f"Bearer {bearer_token}"} if bearer_token else {}
+            response = await client.get(url, headers=headers)
             return response.is_success
     except httpx.HTTPError:
         return False
@@ -196,7 +197,7 @@ async def connections(tenant: str = Depends(require_demo_tenant)):
     workflow, memory, worker, qdrant = await asyncio.gather(
         _service_reachable(settings.workflow_management_base_url.rstrip('/') + '/health'),
         _service_reachable(settings.memory_base_url.rstrip('/') + '/ready'),
-        _service_reachable(settings.memory_worker_metrics_url),
+        _service_reachable(settings.memory_worker_metrics_url, settings.memory_worker_metrics_token.get_secret_value()),
         _service_reachable(settings.qdrant_url.rstrip('/') + '/'),
     )
     return {

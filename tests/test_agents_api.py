@@ -9,6 +9,7 @@ import pytest
 
 from agent_platform.api import agents as runtime
 from agent_platform.api import studio as knowledge
+from agent_platform.api.auth import issue_session
 from agent_platform.config import settings
 from agent_platform.main import app
 
@@ -17,13 +18,17 @@ def _configure(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(settings, "app_env", "local")
     monkeypatch.setattr(settings, "platform_demo_tenant_id", "tenant-a")
-    monkeypatch.setattr(settings, "platform_demo_api_key", type(settings.platform_demo_api_key)("test-key"))
+    monkeypatch.setattr(settings, "platform_session_signing_key", SecretStr("test-session-signing-key-is-32-bytes-long"))
+
+
+def _auth_headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {issue_session('developer@example.local', 'tenant-a')}"}
 
 
 def _create_agent(client: TestClient, name: str, prompt: str, tools=None) -> str:
     response = client.post(
         "/api/v1/resources/agents",
-        headers={"Authorization": "Bearer test-key"},
+        headers=_auth_headers(),
         json={"name": name, "config": {"system_prompt": prompt, "status": "draft", "tools": tools if tools is not None else ["delegate_to_agent"]}},
     )
     assert response.status_code == 201
@@ -33,7 +38,7 @@ def _create_agent(client: TestClient, name: str, prompt: str, tools=None) -> str
 def test_active_agent_can_delegate_to_active_specialist_and_saves_trace(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
     with TestClient(app) as client:
-        headers = {"Authorization": "Bearer test-key"}
+        headers = _auth_headers()
         parent_id = _create_agent(client, "Coordinator", "Route specialist work and summarize it.")
         child_id = _create_agent(client, "Policy specialist", "Answer policy questions.")
         assert client.post(f"/api/v1/agents/{parent_id}/activate", headers=headers).status_code == 200
@@ -129,7 +134,7 @@ def test_knowledge_document_can_be_indexed_listed_and_deleted(monkeypatch, tmp_p
     monkeypatch.setattr(knowledge, "vectors", vectors)
     monkeypatch.setattr(knowledge, "qdrant", qdrant)
     with TestClient(app) as client:
-        headers = {"Authorization": "Bearer test-key"}
+        headers = _auth_headers()
         created = client.post("/api/v1/knowledge/documents", headers=headers, json={
             "name": "Handbook", "text": "  A useful handbook section.  ",
         })
@@ -148,8 +153,9 @@ def test_knowledge_document_can_be_indexed_listed_and_deleted(monkeypatch, tmp_p
 
 def test_custom_http_tool_is_tenant_scoped_and_can_be_deleted(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
+    monkeypatch.setattr(settings, "platform_tool_secret_env_allowlist", "SHIPMENTS_API_KEY")
     with TestClient(app) as client:
-        headers = {"Authorization": "Bearer test-key"}
+        headers = _auth_headers()
         created = client.post("/api/v1/gateway/tools", headers=headers, json={
             "name": "Shipment lookup",
             "description": "Look up a shipment by its reference number.",
@@ -168,10 +174,24 @@ def test_custom_http_tool_is_tenant_scoped_and_can_be_deleted(monkeypatch, tmp_p
         assert tool["id"] not in {item["id"] for item in client.get("/api/v1/gateway/tools", headers=headers).json()}
 
 
+def test_custom_tool_secret_reference_must_be_operator_allowlisted(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    with TestClient(app) as client:
+        response = client.post("/api/v1/gateway/tools", headers=_auth_headers(), json={
+            "name": "Shipment lookup",
+            "description": "Look up a shipment by its reference number.",
+            "method": "GET",
+            "url": "https://shipping.example.test/api/search",
+            "auth_env_var": "SHIPMENTS_API_KEY",
+        })
+    assert response.status_code == 422
+    assert "PLATFORM_TOOL_SECRET_ENV_ALLOWLIST" in response.json()["detail"]
+
+
 def test_agent_can_call_selected_custom_http_tool(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
     with TestClient(app) as client:
-        headers = {"Authorization": "Bearer test-key"}
+        headers = _auth_headers()
         tool = client.post("/api/v1/gateway/tools", headers=headers, json={
             "name": "Shipment lookup",
             "description": "Look up a shipment by its reference number.",
@@ -204,7 +224,7 @@ def test_agent_can_call_selected_custom_http_tool(monkeypatch, tmp_path):
 def test_custom_tool_rejects_insecure_or_invalid_configuration(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
     with TestClient(app) as client:
-        headers = {"Authorization": "Bearer test-key"}
+        headers = _auth_headers()
         payload = {"name": "Bad endpoint", "description": "This is sufficiently descriptive.", "method": "POST", "url": "http://example.com/private", "input_schema": {"type": "object", "properties": {}}}
         response = client.post("/api/v1/gateway/tools", headers=headers, json=payload)
         assert response.status_code == 422
@@ -212,17 +232,18 @@ def test_custom_tool_rejects_insecure_or_invalid_configuration(monkeypatch, tmp_
 
 def test_workflow_service_can_run_agent_with_signed_tenant_scope(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
-    monkeypatch.setattr(settings, "workflow_management_service_token", type(settings.workflow_management_service_token)("workflow-secret"))
+    workflow_token = "workflow-service-test-token-at-least-32-characters"
+    monkeypatch.setattr(settings, "workflow_management_service_token", type(settings.workflow_management_service_token)(workflow_token))
     async def model(messages, tools, profile):
         return {"content": "Agent result for the workflow."}
     monkeypatch.setattr(runtime, "request_model", model)
     with TestClient(app) as client:
-        headers = {"Authorization": "Bearer test-key"}
+        headers = _auth_headers()
         agent_id = _create_agent(client, "Workflow agent", "Summarize workflow inputs.", [])
         client.post(f"/api/v1/agents/{agent_id}/activate", headers=headers)
         denied = client.post(f"/api/v1/agents/internal/{agent_id}/runs", headers={"Authorization": "Bearer wrong", "X-Tenant-ID": "tenant-a"}, json={"message": "hello"})
         assert denied.status_code == 401
-        result = client.post(f"/api/v1/agents/internal/{agent_id}/runs", headers={"Authorization": "Bearer workflow-secret", "X-Tenant-ID": "tenant-a"}, json={"message": "Summarize these steps"})
+        result = client.post(f"/api/v1/agents/internal/{agent_id}/runs", headers={"Authorization": f"Bearer {workflow_token}", "X-Tenant-ID": "tenant-a"}, json={"message": "Summarize these steps"})
         assert result.status_code == 201
         assert result.json()["output"] == "Agent result for the workflow."
 
@@ -235,7 +256,7 @@ def test_memory_tool_is_allowlisted_scoped_and_traced(monkeypatch, tmp_path):
         return {"results": [{"content": "Prefers concise answers."}]}
     monkeypatch.setattr(runtime, "_memory_call", memory)
     with TestClient(app) as client:
-        headers = {"Authorization": "Bearer test-key"}
+        headers = _auth_headers()
         agent_id = _create_agent(client, "Memory user", "Use memory", ["search_memory"])
         client.post(f"/api/v1/agents/{agent_id}/activate", headers=headers)
         responses = iter([
@@ -256,7 +277,7 @@ def test_memory_tool_is_allowlisted_scoped_and_traced(monkeypatch, tmp_path):
 def test_unselected_tool_cannot_be_called(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
     with TestClient(app) as client:
-        headers = {"Authorization": "Bearer test-key"}
+        headers = _auth_headers()
         agent_id = _create_agent(client, "No tools", "Do not use tools", [])
         client.post(f"/api/v1/agents/{agent_id}/activate", headers=headers)
         async def model(messages, tools, profile):
@@ -280,7 +301,7 @@ def test_knowledge_tool_filters_by_tenant_and_saves_result_trace(monkeypatch, tm
     monkeypatch.setattr(runtime, "qdrant", search)
     monkeypatch.setattr(settings, "embedding_model", "embed-model")
     with TestClient(app) as client:
-        headers = {"Authorization": "Bearer test-key"}
+        headers = _auth_headers()
         agent_id = _create_agent(client, "Knowledge user", "Search policy", ["search_knowledge"])
         client.post(f"/api/v1/agents/{agent_id}/activate", headers=headers)
         responses = iter([
@@ -308,7 +329,7 @@ def test_gateway_catalog_reports_service_availability(monkeypatch, tmp_path):
         return True
     monkeypatch.setattr(gateway, "_service_reachable", reachable)
     with TestClient(app) as client:
-        result = client.get("/api/v1/gateway/tools", headers={"Authorization": "Bearer test-key"})
+        result = client.get("/api/v1/gateway/tools", headers=_auth_headers())
     assert result.status_code == 200
     assert {tool["id"] for tool in result.json()} == {"delegate_to_agent", "search_memory", "search_knowledge"}
     assert all(tool["available"] for tool in result.json())
@@ -317,7 +338,7 @@ def test_gateway_catalog_reports_service_availability(monkeypatch, tmp_path):
 def test_draft_agent_cannot_run(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
     with TestClient(app) as client:
-        headers = {"Authorization": "Bearer test-key"}
+        headers = _auth_headers()
         agent_id = _create_agent(client, "Draft", "Not available until activated.")
         response = client.post(
             f"/api/v1/agents/{agent_id}/runs", headers=headers, json={"message": "Run this."}
