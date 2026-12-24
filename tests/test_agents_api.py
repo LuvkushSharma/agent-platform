@@ -8,6 +8,7 @@ from pydantic import SecretStr
 import pytest
 
 from agent_platform.api import agents as runtime
+from agent_platform.api import studio as knowledge
 from agent_platform.config import settings
 from agent_platform.main import app
 
@@ -107,6 +108,42 @@ def test_unknown_profile_provider_is_rejected():
     with pytest.raises(HTTPException) as error:
         runtime.resolve_provider({"config": {"model_provider": "unknown"}})
     assert error.value.status_code == 422
+
+
+def test_knowledge_document_can_be_indexed_listed_and_deleted(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    monkeypatch.setattr(settings, "embedding_api_key", SecretStr("embedding-test"))
+    monkeypatch.setattr(settings, "embedding_model", "test-embed")
+    qdrant_calls = []
+
+    async def vectors(texts):
+        assert texts == ["A useful handbook section."]
+        return [[0.1, 0.2, 0.3]]
+
+    async def qdrant(method, path, body=None):
+        qdrant_calls.append((method, path, body))
+        if method == "GET":
+            return {"result": {"status": "green"}}
+        return {"result": {"status": "completed"}}
+
+    monkeypatch.setattr(knowledge, "vectors", vectors)
+    monkeypatch.setattr(knowledge, "qdrant", qdrant)
+    with TestClient(app) as client:
+        headers = {"Authorization": "Bearer test-key"}
+        created = client.post("/api/v1/knowledge/documents", headers=headers, json={
+            "name": "Handbook", "text": "  A useful handbook section.  ",
+        })
+        assert created.status_code == 201
+        document = created.json()
+        assert document["config"]["chunks"] == 1
+        listed = client.get("/api/v1/resources/documents", headers=headers)
+        assert [item["id"] for item in listed.json()] == [document["id"]]
+        deleted = client.delete(f"/api/v1/knowledge/documents/{document['id']}", headers=headers)
+        assert deleted.status_code == 204
+        assert client.get("/api/v1/resources/documents", headers=headers).json() == []
+        delete_call = next(call for call in qdrant_calls if call[0] == "POST")
+        assert delete_call[1].startswith("/collections/")
+        assert delete_call[2]["filter"]["must"][0]["key"] == "tenant"
 
 
 def test_custom_http_tool_is_tenant_scoped_and_can_be_deleted(monkeypatch, tmp_path):

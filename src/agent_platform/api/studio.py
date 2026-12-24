@@ -126,7 +126,12 @@ async def qdrant(method, path, body=None):
 
 @router.post('/knowledge/documents', status_code=201)
 async def upload(body: Document, tenant: str = Depends(require_demo_tenant)):
-    chunks = [body.text[start:start+1200] for start in range(0, len(body.text), 1000)]
+    if not body.name.strip():
+        raise HTTPException(422, 'Document name cannot be blank')
+    normalized_text = body.text.strip()
+    if not normalized_text:
+        raise HTTPException(422, 'Document text cannot be blank')
+    chunks = [normalized_text[start:start+1200] for start in range(0, len(normalized_text), 1000)]
     document_id = str(uuid.uuid4())
     try:
         embedded = await vectors(chunks)
@@ -137,7 +142,37 @@ async def upload(body: Document, tenant: str = Depends(require_demo_tenant)):
             await qdrant('PUT', '/collections/'+collection, {'vectors':{'size':len(embedded[0]), 'distance':'Cosine'}})
         await qdrant('PUT', '/collections/'+collection+'/points?wait=true', {'points':[{'id':str(uuid.uuid4()),'vector':vector,'payload':{'tenant':tenant,'document_id':document_id,'source':body.name,'chunk':index,'text':chunk,'model':settings.embedding_model}} for index,(chunk,vector) in enumerate(zip(chunks,embedded, strict=True))]})
     except (httpx.HTTPError, ValueError, KeyError) as exc: raise HTTPException(502, 'Knowledge indexing failed. Check Qdrant and embedding provider configuration.') from exc
-    return persist('documents', tenant, {'name':body.name,'config':{'document_id':document_id,'chunks':len(chunks),'text':body.text,'embedding_model':settings.embedding_model}})
+    return persist('documents', tenant, {'name':body.name.strip(),'config':{'document_id':document_id,'chunks':len(chunks),'text':normalized_text,'embedding_model':settings.embedding_model}})
+
+
+@router.delete('/knowledge/documents/{resource_id}', status_code=204)
+async def delete_document(resource_id: str, tenant: str = Depends(require_demo_tenant)):
+    """Remove one tenant-owned document and its indexed chunks."""
+    with database() as db:
+        row = db.execute(
+            "SELECT body FROM resources WHERE id=? AND tenant=? AND kind='documents'",
+            (resource_id, tenant),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, 'Knowledge document not found')
+        document = json.loads(row[0])
+        document_id = document.get('config', {}).get('document_id')
+    try:
+        if document_id:
+            await qdrant('POST', '/collections/' + settings.qdrant_collection + '/points/delete?wait=true', {
+                'filter': {'must': [
+                    {'key': 'tenant', 'match': {'value': tenant}},
+                    {'key': 'document_id', 'match': {'value': document_id}},
+                ]},
+            })
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, 'Could not remove the indexed document. Check Qdrant and retry.') from exc
+    with database() as db:
+        db.execute(
+            "DELETE FROM resources WHERE id=? AND tenant=? AND kind='documents'",
+            (resource_id, tenant),
+        )
+    return Response(status_code=204)
 
 @router.post('/knowledge/search')
 async def search(body: Search, tenant: str = Depends(require_demo_tenant)):
