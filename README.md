@@ -80,10 +80,10 @@ python -m pytest
 
 ## Next implementation slices
 
-1. Replace the local demo key with real user and tenant authentication.
-2. Expand the agent runtime with a production tool gateway, provider management, and durable production storage.
+1. Add email verification, password recovery and managed user identity beyond local account authentication.
+2. Add durable production storage and production secret management.
 3. Expand workflow actions and execution policies beyond the current local graph runtime.
-4. Add knowledge ingestion status and production-grade provider/secret management.
+4. Add document ingestion progress and richer knowledge source management.
 
 ## Local studio integrations
 
@@ -93,9 +93,9 @@ The studio can generate a workflow plan through an OpenAI-compatible chat endpoi
 STUDIO_LLM_BASE_URL=https://openrouter.ai/api/v1
 STUDIO_LLM_API_KEY=
 STUDIO_LLM_MODEL=openrouter/free
-EMBEDDING_BASE_URL=https://api.openai.com/v1
+EMBEDDING_BASE_URL=https://openrouter.ai/api/v1
 EMBEDDING_API_KEY=
-EMBEDDING_MODEL=
+EMBEDDING_MODEL=nvidia/nemotron-3.5-embed-1b:free
 QDRANT_URL=http://127.0.0.1:6333
 QDRANT_API_KEY=
 QDRANT_COLLECTION=platform_knowledge
@@ -106,11 +106,13 @@ MEMORY_WORKER_METRICS_URL=http://127.0.0.1:8003/metrics
 
 Chat planning and knowledge indexing return a clear configuration error until their providers are set up. Uploaded document text and chunk text are stored as Qdrant payloads; the local SQLite catalog keeps source details for the document tab. Run output and schedules use Temporal.
 
+For hosted Qdrant, create a cluster, then create a **Database API key** from that cluster's API Keys page. Put the cluster's HTTPS endpoint in `QDRANT_URL` and its database key in `QDRANT_API_KEY` in this service's private `.env`; the Cloud Management key is a different credential and will not work here. The free OpenRouter embedding endpoint is rate-limited and its provider terms allow input collection, so use synthetic or non-confidential documents with it. Configure another embedding provider before indexing sensitive content. Embedding model changes require re-indexing documents because vectors from different models cannot be compared safely.
+
 The executable graph runtime currently supports a manual trigger, `transform` values, nested `condition` groups with `AND`/`OR`, and an end node. Python/Node code, HTTP, and LLM blocks can be saved and configured in the editor; the worker rejects them until their isolated or provider backed activity adapters exist. The code editor never runs customer code inside the API or Temporal worker.
 
-## Agent profiles and handoffs
+## Agent profiles, Gateway tools and handoffs
 
-Agent profiles are drafts until activated. Each profile can choose `workspace_default`, `openrouter`, or `google`. The `workspace_default` option uses `STUDIO_LLM_BASE_URL`, `STUDIO_LLM_API_KEY`, and `STUDIO_LLM_MODEL`. OpenRouter uses the server-side `OPENROUTER_API_KEY` and optional `OPENROUTER_DEFAULT_MODEL`; Google Gemini uses `GOOGLE_API_KEY`, `GOOGLE_LLM_BASE_URL`, and `GOOGLE_LLM_MODEL`. A profile's optional model name overrides that provider's default. The credentials are never stored in the profile or sent to the browser. `GET /api/v1/gateway/tools` lists the built-in `delegate_to_agent`, `search_memory`, and `search_knowledge` tools and their current availability. Only IDs explicitly saved in an agent's `config.tools` array are exposed to its model. Memory search is scoped to the run's user, agent, and session IDs. Knowledge search filters Qdrant results to the authenticated tenant. Tool inputs and outputs are included in the run trace. Agent delegation is limited to four levels and eight handoffs per run, and cycles are rejected. Completed runs and tool steps are stored in the local studio database.
+Agent profiles are drafts until activated. Each profile can choose `workspace_default`, `openrouter`, or `google`. The `workspace_default` option uses `STUDIO_LLM_BASE_URL`, `STUDIO_LLM_API_KEY`, and `STUDIO_LLM_MODEL`. OpenRouter uses the server-side `OPENROUTER_API_KEY` and optional `OPENROUTER_DEFAULT_MODEL`; Google Gemini uses `GOOGLE_API_KEY`, `GOOGLE_LLM_BASE_URL`, and `GOOGLE_LLM_MODEL`. A profile's optional model name overrides that provider's default. Credentials stay on the backend. `GET /api/v1/gateway/tools` lists `delegate_to_agent`, `search_memory`, and `search_knowledge`, with readiness status. Only IDs explicitly saved in an agent's `config.tools` array are exposed to its model. Memory search uses the run's user, agent and session IDs; knowledge search filters Qdrant results to the authenticated tenant. Tool inputs and outputs appear in the run trace. Agent delegation is limited to four levels and eight handoffs per run, and cycles are rejected. Completed runs and tool steps are stored in the local studio database.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
