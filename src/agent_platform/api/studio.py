@@ -1,9 +1,7 @@
 """Studio resources, model-assisted planning, and tenant-scoped knowledge retrieval."""
 import json
-import sqlite3
 import uuid
 import asyncio
-from pathlib import Path
 from typing import Literal
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -12,6 +10,7 @@ from agent_platform.api.auth import require_demo_tenant
 from agent_platform.api.workflows import _forward, WorkflowCreate
 from agent_platform.config import settings
 from agent_platform.api import vector_store
+from agent_platform.persistence import platform_repository
 
 router = APIRouter(prefix='/api/v1', tags=['studio'])
 CATALOG = [
@@ -25,25 +24,17 @@ CATALOG = [
     {'id': 'http', 'name': 'HTTP request', 'available': True, 'reason': 'Calls a configured HTTPS endpoint from the workflow worker'},
 ]
 
-def database():
-    Path('.local').mkdir(exist_ok=True)
-    db = sqlite3.connect('.local/studio.db')
-    db.execute('CREATE TABLE IF NOT EXISTS resources (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL)')
-    return db
-
 class Resource(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     config: dict = Field(default_factory=dict)
 
 @router.get('/resources/{kind}')
 def resources(kind: Literal['agents', 'tickets', 'documents', 'integrations'], tenant: str = Depends(require_demo_tenant)):
-    with database() as db:
-        return [json.loads(row[0]) for row in db.execute('SELECT body FROM resources WHERE tenant=? AND kind=? ORDER BY rowid DESC', (tenant, kind))]
+    return platform_repository().list_resources(tenant, kind)
 
 def persist(kind, tenant, body):
     item = {'id': str(uuid.uuid4()), **body}
-    with database() as db:
-        db.execute('INSERT INTO resources VALUES (?, ?, ?, ?)', (item['id'], tenant, kind, json.dumps(item)))
+    platform_repository().create_resource(tenant, kind, item)
     return item
 
 @router.post('/resources/{kind}', status_code=201)
@@ -59,25 +50,15 @@ def update_agent(resource_id: str, body: Resource, tenant: str = Depends(require
     if any(word in key.lower() for key in body.config for word in ('secret', 'password', 'api_key', 'token')):
         raise HTTPException(422, 'Store credential references, never secret values')
     item = {'id': resource_id, **body.model_dump()}
-    with database() as db:
-        result = db.execute(
-            'UPDATE resources SET body=? WHERE id=? AND tenant=? AND kind=?',
-            (json.dumps(item), resource_id, tenant, 'agents'),
-        )
-        if result.rowcount == 0:
-            raise HTTPException(404, 'Agent profile not found')
+    if not platform_repository().update_resource(tenant, 'agents', resource_id, item):
+        raise HTTPException(404, 'Agent profile not found')
     return item
 
 
 @router.delete('/resources/agents/{resource_id}', status_code=204)
 def delete_agent(resource_id: str, tenant: str = Depends(require_demo_tenant)):
-    with database() as db:
-        result = db.execute(
-            'DELETE FROM resources WHERE id=? AND tenant=? AND kind=?',
-            (resource_id, tenant, 'agents'),
-        )
-        if result.rowcount == 0:
-            raise HTTPException(404, 'Agent profile not found')
+    if not platform_repository().delete_resource(tenant, 'agents', resource_id):
+        raise HTTPException(404, 'Agent profile not found')
     return Response(status_code=204)
 
 @router.get('/actions')
@@ -170,25 +151,16 @@ async def upload(body: Document, tenant: str = Depends(require_demo_tenant)):
 @router.delete('/knowledge/documents/{resource_id}', status_code=204)
 async def delete_document(resource_id: str, tenant: str = Depends(require_demo_tenant)):
     """Remove one tenant-owned document and its indexed chunks."""
-    with database() as db:
-        row = db.execute(
-            "SELECT body FROM resources WHERE id=? AND tenant=? AND kind='documents'",
-            (resource_id, tenant),
-        ).fetchone()
-        if row is None:
-            raise HTTPException(404, 'Knowledge document not found')
-        document = json.loads(row[0])
-        document_id = document.get('config', {}).get('document_id')
+    document = platform_repository().get_resource(tenant, 'documents', resource_id)
+    if document is None:
+        raise HTTPException(404, 'Knowledge document not found')
+    document_id = document.get('config', {}).get('document_id')
     try:
         if document_id:
             await vector_store.delete_document(_configured_vector_store(tenant), tenant=tenant, document_id=document_id)
     except httpx.HTTPError as exc:
         raise HTTPException(502, 'Could not remove the indexed document. Check the connected Knowledge database and retry.') from exc
-    with database() as db:
-        db.execute(
-            "DELETE FROM resources WHERE id=? AND tenant=? AND kind='documents'",
-            (resource_id, tenant),
-        )
+    platform_repository().delete_resource(tenant, 'documents', resource_id)
     return Response(status_code=204)
 
 @router.post('/knowledge/search')
@@ -203,9 +175,7 @@ async def search(body: Search, tenant: str = Depends(require_demo_tenant)):
 async def reindex_knowledge(tenant: str = Depends(require_demo_tenant)):
     """Re-embed saved tenant documents into the currently selected Knowledge database."""
     config = _configured_vector_store(tenant)
-    with database() as db:
-        rows = db.execute("SELECT body FROM resources WHERE tenant=? AND kind='documents' ORDER BY rowid", (tenant,)).fetchall()
-    documents = [json.loads(row[0]) for row in rows]
+    documents = platform_repository().list_resources(tenant, 'documents', newest_first=False)
     if not documents:
         return {"reindexed": 0}
     for document in documents:

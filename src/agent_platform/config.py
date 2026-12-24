@@ -33,6 +33,12 @@ class Settings(BaseSettings):
     platform_local_password: SecretStr = SecretStr("")
     platform_session_signing_key: SecretStr = SecretStr("")
     platform_session_ttl_seconds: int = 43200
+    platform_storage_provider: str = "sqlite"
+    mongo_db_uri_template: str = ""
+    mongo_db_user_name: str = ""
+    mongo_db_user_password: SecretStr = SecretStr("")
+    mongo_db_name: str = "northstar"
+    google_oauth_client_id: str = ""
     workflow_management_base_url: str = "http://127.0.0.1:8000"
     workflow_management_service_token: SecretStr = SecretStr("")
     workflow_management_timeout_seconds: float = 5.0

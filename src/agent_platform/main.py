@@ -13,10 +13,17 @@ from agent_platform.api.agents import router as agents_router
 from agent_platform.api.gateway import router as gateway_router
 from agent_platform.api.auth_limits import auth_request_limited
 from agent_platform.config import settings
+from agent_platform.persistence import platform_repository
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if settings.app_env != "local":
+        if settings.platform_storage_provider.strip().casefold() != "mongodb":
+            raise RuntimeError("Hosted Northstar requires PLATFORM_STORAGE_PROVIDER=mongodb")
+        if len(settings.platform_credential_encryption_key.get_secret_value()) < 32:
+            raise RuntimeError("Hosted Northstar requires PLATFORM_CREDENTIAL_ENCRYPTION_KEY")
+        platform_repository().check_connection()
     app.state.workflow_client = httpx.AsyncClient(timeout=settings.workflow_management_timeout_seconds)
     try:
         yield
@@ -41,11 +48,22 @@ if settings.app_env == "local":
         allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],
     )
+else:
+    import os
+    origins = [origin.strip() for origin in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",") if origin.strip()]
+    if origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=origins,
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type"],
+        )
 
 
 @app.middleware("http")
 async def security_headers_and_auth_throttle(request: Request, call_next):  # type: ignore[no-untyped-def]
-    if request.url.path in {"/api/v1/auth/login", "/api/v1/auth/signup"}:
+    if request.url.path in {"/api/v1/auth/login", "/api/v1/auth/signup", "/api/v1/auth/google"}:
         client_id = request.client.host if request.client else "unknown"
         if auth_request_limited(client_id):
             response = JSONResponse({"detail": "Too many sign-in or sign-up attempts. Wait one minute and try again."}, status_code=429)

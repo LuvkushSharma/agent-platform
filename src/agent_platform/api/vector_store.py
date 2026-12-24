@@ -2,11 +2,9 @@
 
 import asyncio
 import ipaddress
-import sqlite3
 import re
 import socket
 import uuid
-from pathlib import Path
 from typing import Literal, Protocol
 from urllib.parse import urlsplit
 
@@ -16,6 +14,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from agent_platform.api.credential_vault import decrypt_credential, encrypt_credential
 from agent_platform.config import settings
+from agent_platform.persistence import platform_repository
 
 
 class VectorStoreInput(BaseModel):
@@ -50,31 +49,21 @@ class VectorStoreInput(BaseModel):
         return value.strip() if value and value.strip() else None
 
 
-def _db() -> sqlite3.Connection:
-    Path(".local").mkdir(exist_ok=True)
-    db = sqlite3.connect(".local/studio.db")
-    db.execute("CREATE TABLE IF NOT EXISTS vector_store_configs (tenant TEXT PRIMARY KEY, provider TEXT NOT NULL, endpoint TEXT NOT NULL, index_name TEXT NOT NULL, api_key_encrypted TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
-    return db
-
-
 def get_config(tenant: str) -> dict[str, str] | None:
-    with _db() as db:
-        row = db.execute("SELECT provider, endpoint, index_name, api_key_encrypted FROM vector_store_configs WHERE tenant=?", (tenant,)).fetchone()
+    row = platform_repository().get_vector_config(tenant)
     if row is None:
         return None
-    return {"provider": row[0], "endpoint": row[1], "index": row[2], "api_key": decrypt_credential(row[3])}
+    return {"provider": row["provider"], "endpoint": row["endpoint"], "index": row["index"], "api_key": decrypt_credential(row["api_key_encrypted"])}
 
 
 def public_config(tenant: str) -> dict[str, object]:
-    with _db() as db:
-        row = db.execute("SELECT provider, endpoint, index_name FROM vector_store_configs WHERE tenant=?", (tenant,)).fetchone()
-    return {"configured": bool(row), "provider": row[0] if row else None, "endpoint": row[1] if row else None, "index": row[2] if row else None}
+    row = platform_repository().get_vector_config(tenant)
+    return {"configured": bool(row), "provider": row["provider"] if row else None, "endpoint": row["endpoint"] if row else None, "index": row["index"] if row else None}
 
 
 def save_config(tenant: str, config: VectorStoreInput, api_key: str) -> None:
     encrypted = encrypt_credential(api_key)
-    with _db() as db:
-        db.execute("INSERT INTO vector_store_configs (tenant, provider, endpoint, index_name, api_key_encrypted) VALUES (?, ?, ?, ?, ?) ON CONFLICT(tenant) DO UPDATE SET provider=excluded.provider, endpoint=excluded.endpoint, index_name=excluded.index_name, api_key_encrypted=excluded.api_key_encrypted, updated_at=CURRENT_TIMESTAMP", (tenant, config.provider, config.endpoint, config.index, encrypted))
+    platform_repository().save_vector_config(tenant, {"provider": config.provider, "endpoint": config.endpoint, "index": config.index, "api_key_encrypted": encrypted})
 
 
 class StoreAdapter(Protocol):
@@ -199,6 +188,5 @@ async def delete_document(config: dict[str, str], **kwargs) -> None:
 
 
 def remove_config(tenant: str) -> None:
-    with _db() as db:
-        db.execute("DELETE FROM vector_store_configs WHERE tenant=?", (tenant,))
+    platform_repository().delete_vector_config(tenant)
 

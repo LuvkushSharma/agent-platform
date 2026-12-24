@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import uuid
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -18,6 +16,7 @@ from agent_platform.api.gateway import call_custom_tool
 from agent_platform.api.studio import _memory_call, vectors, _configured_vector_store
 from agent_platform.api import vector_store
 from agent_platform.config import settings
+from agent_platform.persistence import PlatformRepository, platform_repository
 
 router = APIRouter(prefix="/api/v1/agents", tags=["agents"])
 MAX_HANDOFF_DEPTH = 4
@@ -37,61 +36,41 @@ class WorkflowModelRequest(BaseModel):
     message: str = Field(min_length=1, max_length=20_000)
 
 
-def database() -> sqlite3.Connection:
-    Path(".local").mkdir(exist_ok=True)
-    db = sqlite3.connect(".local/studio.db")
-    db.execute(
-        "CREATE TABLE IF NOT EXISTS resources (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL)"
-    )
-    db.execute(
-        "CREATE TABLE IF NOT EXISTS agent_runs (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, agent_id TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL)"
-    )
-    return db
+def database() -> PlatformRepository:
+    """Compatibility factory; handlers depend on the platform repository port."""
+    return platform_repository()
 
 
-def _profile(db: sqlite3.Connection, tenant: str, agent_id: str) -> dict[str, Any]:
-    row = db.execute(
-        "SELECT body FROM resources WHERE id=? AND tenant=? AND kind='agents'",
-        (agent_id, tenant),
-    ).fetchone()
-    if row is None:
+def _profile(db: PlatformRepository, tenant: str, agent_id: str) -> dict[str, Any]:
+    profile = db.get_resource(tenant, "agents", agent_id)
+    if profile is None:
         raise HTTPException(404, "Agent profile not found")
-    return json.loads(row[0])
+    return profile
 
 
-def _active_profiles(db: sqlite3.Connection, tenant: str) -> list[dict[str, Any]]:
-    rows = db.execute(
-        "SELECT body FROM resources WHERE tenant=? AND kind='agents' ORDER BY rowid",
-        (tenant,),
-    ).fetchall()
-    return [profile for (raw,) in rows if (profile := json.loads(raw)).get("config", {}).get("status") == "active"]
+def _active_profiles(db: PlatformRepository, tenant: str) -> list[dict[str, Any]]:
+    return [profile for profile in db.list_resources(tenant, "agents", newest_first=False) if profile.get("config", {}).get("status") == "active"]
 
 
 @router.post("/{agent_id}/activate")
 def activate_agent(agent_id: str, tenant: str = Depends(require_demo_tenant)) -> dict[str, Any]:
     """Make a saved agent callable by users and other agents in this tenant."""
-    with database() as db:
-        profile = _profile(db, tenant, agent_id)
-        if not str(profile.get("config", {}).get("system_prompt", "")).strip():
-            raise HTTPException(409, "Add system instructions before activating this agent")
-        profile.setdefault("config", {})["status"] = "active"
-        db.execute(
-            "UPDATE resources SET body=? WHERE id=? AND tenant=? AND kind='agents'",
-            (json.dumps(profile), agent_id, tenant),
-        )
+    db = database()
+    profile = _profile(db, tenant, agent_id)
+    if not str(profile.get("config", {}).get("system_prompt", "")).strip():
+        raise HTTPException(409, "Add system instructions before activating this agent")
+    profile.setdefault("config", {})["status"] = "active"
+    db.update_resource(tenant, "agents", agent_id, profile)
     return profile
 
 
 @router.post("/{agent_id}/archive")
 def archive_agent(agent_id: str, tenant: str = Depends(require_demo_tenant)) -> dict[str, Any]:
     """Prevent new runs and delegation to this agent."""
-    with database() as db:
-        profile = _profile(db, tenant, agent_id)
-        profile.setdefault("config", {})["status"] = "archived"
-        db.execute(
-            "UPDATE resources SET body=? WHERE id=? AND tenant=? AND kind='agents'",
-            (json.dumps(profile), agent_id, tenant),
-        )
+    db = database()
+    profile = _profile(db, tenant, agent_id)
+    profile.setdefault("config", {})["status"] = "archived"
+    db.update_resource(tenant, "agents", agent_id, profile)
     return profile
 
 
@@ -176,19 +155,15 @@ def _tool_definitions(selected: set[str], profiles: list[dict[str, Any]], custom
     return definitions
 
 
-def _custom_tools(db: sqlite3.Connection, tenant: str) -> list[dict[str, Any]]:
-    rows = db.execute(
-        "SELECT body FROM resources WHERE tenant=? AND kind='gateway_tools' ORDER BY rowid",
-        (tenant,),
-    ).fetchall()
-    return [json.loads(row[0]) for row in rows]
+def _custom_tools(db: PlatformRepository, tenant: str) -> list[dict[str, Any]]:
+    return db.list_resources(tenant, "gateway_tools", newest_first=False)
 
 
 async def _dispatch_tool(
     name: str,
     arguments: dict[str, Any],
     *,
-    db: sqlite3.Connection,
+    db: PlatformRepository,
     tenant: str,
     profile: dict[str, Any],
     request: AgentRunRequest,
@@ -235,7 +210,7 @@ async def _dispatch_tool(
 
 
 async def _run_agent(
-    db: sqlite3.Connection,
+    db: PlatformRepository,
     tenant: str,
     profile: dict[str, Any],
     message: str,
@@ -311,25 +286,18 @@ async def run_agent(
     request: AgentRunRequest,
     tenant: str = Depends(require_demo_tenant),
 ) -> dict[str, Any]:
-    with database() as db:
-        profile = _profile(db, tenant, agent_id)
-        if profile.get("config", {}).get("status") != "active":
-            raise HTTPException(409, "Activate this agent profile before running it")
-        trace: list[dict[str, Any]] = []
-        output = await _run_agent(db, tenant, profile, request.message, (), trace, {"handoffs": 0, "tool_calls": 0}, request)
-        run = {
-            "id": str(uuid.uuid4()),
-            "agent_id": agent_id,
-            "status": "completed",
-            "input": request.model_dump(),
-            "output": output,
-            "trace": trace,
-            "created_at": datetime.now(UTC).isoformat(),
-        }
-        db.execute(
-            "INSERT INTO agent_runs (id, tenant, agent_id, body, created_at) VALUES (?, ?, ?, ?, ?)",
-            (run["id"], tenant, agent_id, json.dumps(run), run["created_at"]),
-        )
+    db = database()
+    profile = _profile(db, tenant, agent_id)
+    if profile.get("config", {}).get("status") != "active":
+        raise HTTPException(409, "Activate this agent profile before running it")
+    trace: list[dict[str, Any]] = []
+    output = await _run_agent(db, tenant, profile, request.message, (), trace, {"handoffs": 0, "tool_calls": 0}, request)
+    run = {
+        "id": str(uuid.uuid4()), "agent_id": agent_id, "status": "completed",
+        "input": request.model_dump(), "output": output, "trace": trace,
+        "created_at": datetime.now(UTC).isoformat(),
+    }
+    db.create_agent_run(tenant, agent_id, run)
     return run
 
 
@@ -340,21 +308,18 @@ async def run_agent_from_workflow(
     tenant: str = Depends(require_workflow_service_tenant),
 ) -> dict[str, Any]:
     """Internal workflow activity entry point with tenant-scoped service auth."""
-    with database() as db:
-        profile = _profile(db, tenant, agent_id)
-        if profile.get("config", {}).get("status") != "active":
-            raise HTTPException(409, "The workflow's selected agent is not active")
-        trace: list[dict[str, Any]] = []
-        output = await _run_agent(db, tenant, profile, request.message, (), trace, {"handoffs": 0, "tool_calls": 0}, request)
-        run = {
-            "id": str(uuid.uuid4()), "agent_id": agent_id, "status": "completed",
-            "input": request.model_dump(), "output": output, "trace": trace,
-            "created_at": datetime.now(UTC).isoformat(),
-        }
-        db.execute(
-            "INSERT INTO agent_runs (id, tenant, agent_id, body, created_at) VALUES (?, ?, ?, ?, ?)",
-            (run["id"], tenant, agent_id, json.dumps(run), run["created_at"]),
-        )
+    db = database()
+    profile = _profile(db, tenant, agent_id)
+    if profile.get("config", {}).get("status") != "active":
+        raise HTTPException(409, "The workflow's selected agent is not active")
+    trace: list[dict[str, Any]] = []
+    output = await _run_agent(db, tenant, profile, request.message, (), trace, {"handoffs": 0, "tool_calls": 0}, request)
+    run = {
+        "id": str(uuid.uuid4()), "agent_id": agent_id, "status": "completed",
+        "input": request.model_dump(), "output": output, "trace": trace,
+        "created_at": datetime.now(UTC).isoformat(),
+    }
+    db.create_agent_run(tenant, agent_id, run)
     return run
 
 
@@ -378,23 +343,16 @@ async def run_model_from_workflow(
 
 @router.get("/{agent_id}/runs")
 def list_agent_runs(agent_id: str, limit: int = 50, tenant: str = Depends(require_demo_tenant)) -> list[dict[str, Any]]:
-    with database() as db:
-        _profile(db, tenant, agent_id)
-        rows = db.execute(
-            "SELECT body FROM agent_runs WHERE tenant=? AND agent_id=? ORDER BY created_at DESC LIMIT ?",
-            (tenant, agent_id, min(max(limit, 1), 100)),
-        ).fetchall()
-    return [json.loads(row[0]) for row in rows]
+    db = database()
+    _profile(db, tenant, agent_id)
+    return db.list_agent_runs(tenant, agent_id, min(max(limit, 1), 100))
 
 
 @router.get("/{agent_id}/runs/{run_id}")
 def get_agent_run(agent_id: str, run_id: str, tenant: str = Depends(require_demo_tenant)) -> dict[str, Any]:
-    with database() as db:
-        _profile(db, tenant, agent_id)
-        row = db.execute(
-            "SELECT body FROM agent_runs WHERE id=? AND tenant=? AND agent_id=?",
-            (run_id, tenant, agent_id),
-        ).fetchone()
-    if row is None:
+    db = database()
+    _profile(db, tenant, agent_id)
+    run = db.get_agent_run(tenant, agent_id, run_id)
+    if run is None:
         raise HTTPException(404, "Agent run not found")
-    return json.loads(row[0])
+    return run

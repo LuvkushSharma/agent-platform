@@ -9,11 +9,11 @@ import secrets
 import sqlite3
 import time
 import uuid
-from pathlib import Path
 
 from fastapi import APIRouter, Header, HTTPException, status
 from pydantic import BaseModel, Field, field_validator
 
+from agent_platform.accounts import AccountConflict, SQLiteAccountRepository, account_repository
 from agent_platform.config import settings
 
 router = APIRouter(prefix="/api/v1/auth", tags=["authentication"])
@@ -41,6 +41,10 @@ class SignupRequest(LoginRequest):
     password: str = Field(min_length=10, max_length=1024)
 
 
+class GoogleLoginRequest(BaseModel):
+    credential: str = Field(min_length=20, max_length=8192, repr=False)
+
+
 def _b64encode(value: bytes) -> str:
     return base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
 
@@ -57,10 +61,8 @@ def _signing_key() -> bytes:
 
 
 def _accounts_db() -> sqlite3.Connection:
-    Path(".local").mkdir(exist_ok=True)
-    db = sqlite3.connect(".local/studio.db")
-    db.execute("CREATE TABLE IF NOT EXISTS local_accounts (email TEXT PRIMARY KEY, tenant_id TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
-    return db
+    """Compatibility helper for local tools; routes use the repository interface."""
+    return SQLiteAccountRepository()._connect()
 
 
 def _hash_password(password: str, salt: bytes | None = None) -> str:
@@ -130,9 +132,8 @@ def signup(request: SignupRequest) -> dict[str, object]:
         raise HTTPException(404, "Local registration is only available in local development")
     tenant_id = "tenant-" + uuid.uuid4().hex
     try:
-        with _accounts_db() as db:
-            db.execute("INSERT INTO local_accounts (email, tenant_id, password_hash) VALUES (?, ?, ?)", (request.email, tenant_id, _hash_password(request.password)))
-    except sqlite3.IntegrityError as exc:
+        account_repository().create_password_account(request.email, tenant_id, _hash_password(request.password))
+    except AccountConflict as exc:
         raise HTTPException(409, "An account with this email already exists") from exc
     return _session(request.email, tenant_id)
 
@@ -142,11 +143,10 @@ def login(request: LoginRequest) -> dict[str, object]:
     """Verify a persisted local account and issue a tenant-scoped session."""
     if settings.app_env != "local":
         raise HTTPException(404, "Local sign-in is only available in local development")
-    with _accounts_db() as db:
-        row = db.execute("SELECT tenant_id, password_hash FROM local_accounts WHERE email=?", (request.email,)).fetchone()
+    row = account_repository().find_by_email(request.email)
     if row is not None:
-        tenant_id, password_hash = row
-        if _password_matches(request.password, password_hash):
+        tenant_id, password_hash = row.get("tenant_id"), row.get("password_hash")
+        if password_hash and _password_matches(request.password, str(password_hash)):
             return _session(request.email, tenant_id)
         raise _UNAUTHORIZED
     # Keep the original operator-configured account available for migration.
@@ -157,10 +157,33 @@ def login(request: LoginRequest) -> dict[str, object]:
     raise _UNAUTHORIZED
 
 
+@router.post("/google")
+def google_login(request: GoogleLoginRequest) -> dict[str, object]:
+    """Verify Google's signed ID token and issue a Northstar tenant session."""
+    client_id = settings.google_oauth_client_id.strip()
+    if not client_id:
+        raise HTTPException(503, "Google sign-in is not configured on this platform")
+    try:
+        from google.auth.transport.requests import Request as GoogleRequest
+        from google.oauth2 import id_token
+        identity = id_token.verify_oauth2_token(request.credential, GoogleRequest(), client_id)
+    except ImportError as exc:  # pragma: no cover - deployment dependency guard
+        raise HTTPException(503, "Google sign-in dependencies are not installed") from exc
+    except Exception as exc:
+        raise HTTPException(401, "Google sign-in could not verify this account", headers={"WWW-Authenticate": "Bearer"}) from exc
+    email = str(identity.get("email", "")).strip().casefold()
+    subject = str(identity.get("sub", ""))
+    if identity.get("email_verified") is not True or not email or not subject:
+        raise HTTPException(401, "Google must provide a verified email address")
+    try:
+        tenant_id = account_repository().get_or_create_google_account(email, subject)
+    except AccountConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return _session(email, tenant_id)
+
+
 def require_demo_tenant(authorization: str | None = Header(default=None)) -> str:
-    """Authenticate a signed local user session and return its signed tenant."""
-    if settings.app_env != "local":
-        raise HTTPException(status_code=503, detail="Local authentication is disabled")
+    """Authenticate a signed user session and return its signed tenant."""
     provided = authorization.removeprefix("Bearer ") if authorization and authorization.startswith("Bearer ") else ""
     if provided:
         _email, tenant_id = verify_session(provided)
@@ -186,8 +209,6 @@ def require_workflow_service_tenant(
 
 @router.get("/me")
 def current_user(authorization: str | None = Header(default=None)) -> dict[str, str]:
-    if settings.app_env != "local":
-        raise HTTPException(404, "Local sign-in is only available in local development")
     provided = authorization.removeprefix("Bearer ") if authorization and authorization.startswith("Bearer ") else ""
     if not provided:
         raise _UNAUTHORIZED

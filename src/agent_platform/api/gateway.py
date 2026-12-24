@@ -18,6 +18,7 @@ from agent_platform.api.credential_vault import encrypt_credential
 from agent_platform.api.studio import _service_reachable
 from agent_platform.api import vector_store
 from agent_platform.config import settings
+from agent_platform.persistence import platform_repository
 
 router = APIRouter(prefix="/api/v1/gateway", tags=["tool gateway"])
 
@@ -128,13 +129,8 @@ async def list_tools(tenant: str = Depends(require_demo_tenant)) -> list[dict[st
             "reason": None if knowledge_available else "Configure embeddings and connect a Knowledge database in Settings.",
         },
     ]
-    from agent_platform.api.studio import database
-
-    with database() as db:
-        rows = db.execute("SELECT body FROM resources WHERE tenant=? AND kind='gateway_tools' ORDER BY rowid DESC", (tenant,)).fetchall()
     custom = []
-    for (raw,) in rows:
-        tool = json.loads(raw)
+    for tool in platform_repository().list_resources(tenant, "gateway_tools"):
         config = tool["config"]
         reference = config.get("auth_env_var")
         encrypted = config.get("auth_secret_encrypted")
@@ -189,12 +185,8 @@ def create_tool(body: HttpToolCreate, tenant: str = Depends(require_demo_tenant)
 
 @router.delete("/tools/{tool_id}", status_code=204)
 def delete_tool(tool_id: str, tenant: str = Depends(require_demo_tenant)) -> None:
-    from agent_platform.api.studio import database
-
-    with database() as db:
-        deleted = db.execute("DELETE FROM resources WHERE id=? AND tenant=? AND kind='gateway_tools'", (tool_id, tenant))
-        if not deleted.rowcount:
-            raise HTTPException(404, "Custom gateway tool not found")
+    if not platform_repository().delete_resource(tenant, "gateway_tools", tool_id):
+        raise HTTPException(404, "Custom gateway tool not found")
 
 
 async def call_custom_tool(tool: dict[str, object], arguments: dict[str, object]) -> object:
