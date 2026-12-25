@@ -141,11 +141,13 @@ async def upload(body: Document, tenant: str = Depends(require_demo_tenant)):
         raise HTTPException(422, 'Document text cannot be blank')
     chunks = [normalized_text[start:start+1200] for start in range(0, len(normalized_text), 1000)]
     document_id = str(uuid.uuid4())
+    config = _configured_vector_store(tenant)
+    model = vector_store.embedding_model_for(config, settings.embedding_model)
     try:
-        embedded = await vectors(chunks)
-        await vector_store.upsert(_configured_vector_store(tenant), tenant=tenant, model=settings.embedding_model, chunks=chunks, vectors=embedded, document_id=document_id, source=body.name.strip())
+        embedded = None if vector_store.uses_integrated_embeddings(config) else await vectors(chunks)
+        await vector_store.upsert(config, tenant=tenant, model=model or '', chunks=chunks, vectors=embedded, document_id=document_id, source=body.name.strip())
     except (httpx.HTTPError, ValueError, KeyError) as exc: raise HTTPException(502, 'Knowledge indexing failed. Check the connected Knowledge database and embedding provider configuration.') from exc
-    return persist('documents', tenant, {'name':body.name.strip(),'config':{'document_id':document_id,'chunks':len(chunks),'text':normalized_text,'embedding_model':settings.embedding_model}})
+    return persist('documents', tenant, {'name':body.name.strip(),'config':{'document_id':document_id,'chunks':len(chunks),'text':normalized_text,'embedding_model':model}})
 
 
 @router.delete('/knowledge/documents/{resource_id}', status_code=204)
@@ -166,9 +168,15 @@ async def delete_document(resource_id: str, tenant: str = Depends(require_demo_t
 @router.post('/knowledge/search')
 async def search(body: Search, tenant: str = Depends(require_demo_tenant)):
     try:
-        query = (await vectors([body.query]))[0]
-        return await vector_store.query(_configured_vector_store(tenant), tenant=tenant, model=settings.embedding_model, vector=query)
+        return await _knowledge_query(tenant, body.query)
     except (httpx.HTTPError, ValueError, KeyError) as exc: raise HTTPException(502, 'Knowledge search failed. Check the Knowledge database and embedding provider.') from exc
+
+
+async def _knowledge_query(tenant: str, query_text: str, limit: int = 5):
+    config = _configured_vector_store(tenant)
+    model = vector_store.embedding_model_for(config, settings.embedding_model) or ''
+    query_vector = None if vector_store.uses_integrated_embeddings(config) else (await vectors([query_text]))[0]
+    return await vector_store.query(config, tenant=tenant, model=model, vector=query_vector, query_text=query_text, limit=limit)
 
 
 @router.post('/knowledge/reindex')
@@ -185,9 +193,10 @@ async def reindex_knowledge(tenant: str = Depends(require_demo_tenant)):
             raise HTTPException(409, "A saved document is missing its source text and cannot be re-indexed")
         chunks = [text[start:start + 1200] for start in range(0, len(text), 1000)]
         try:
-            embedded = await vectors(chunks)
-            await vector_store.upsert(config, tenant=tenant, model=settings.embedding_model, chunks=chunks, vectors=embedded, document_id=document_id, source=str(document['name']))
-        except httpx.HTTPError as exc:
+            model = vector_store.embedding_model_for(config, settings.embedding_model) or ''
+            embedded = None if vector_store.uses_integrated_embeddings(config) else await vectors(chunks)
+            await vector_store.upsert(config, tenant=tenant, model=model, chunks=chunks, vectors=embedded, document_id=document_id, source=str(document['name']))
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
             raise HTTPException(502, "Re-indexing stopped. Check the embedding provider and vector index dimension, then retry.") from exc
     return {"reindexed": len(documents)}
 
@@ -209,6 +218,7 @@ async def connections(tenant: str = Depends(require_demo_tenant)):
         _service_reachable(settings.memory_worker_metrics_url, settings.memory_worker_metrics_token.get_secret_value()),
     )
     vector_config = vector_store.public_config(tenant)
+    saved_vector_config = _configured_vector_store(tenant) if vector_config['configured'] else None
     try:
         vector_connection = await vector_store.check_connection(_configured_vector_store(tenant)) if vector_config['configured'] else None
         vector_reachable = vector_connection is None and bool(vector_config['configured'])
@@ -217,8 +227,8 @@ async def connections(tenant: str = Depends(require_demo_tenant)):
     return {
         'planner_configured': bool(settings.studio_llm_api_key.get_secret_value()),
         'planner_model': settings.studio_llm_model if settings.studio_llm_api_key.get_secret_value() else None,
-        'embeddings_configured': bool(settings.embedding_api_key.get_secret_value() and settings.embedding_model),
-        'embedding_model': settings.embedding_model or None,
+        'embeddings_configured': bool((saved_vector_config and vector_store.uses_integrated_embeddings(saved_vector_config) and vector_reachable) or (settings.embedding_api_key.get_secret_value() and settings.embedding_model)),
+        'embedding_model': vector_store.embedding_model_for(saved_vector_config, settings.embedding_model) if saved_vector_config else (settings.embedding_model or None),
         'vector_store': {**vector_config, 'connected': vector_reachable},
         'workflow_reachable': workflow,
         'memory_url': settings.memory_base_url,

@@ -13,8 +13,7 @@ from pydantic import BaseModel, Field
 
 from agent_platform.api.auth import require_demo_tenant, require_workflow_service_tenant
 from agent_platform.api.gateway import call_custom_tool
-from agent_platform.api.studio import _memory_call, vectors, _configured_vector_store
-from agent_platform.api import vector_store
+from agent_platform.api.studio import _memory_call, _knowledge_query
 from agent_platform.config import settings
 from agent_platform.persistence import PlatformRepository, platform_repository
 
@@ -199,8 +198,7 @@ async def _dispatch_tool(
         if not query_text or len(query_text) > 4000:
             raise HTTPException(422, "Knowledge query must be 1 to 4000 characters")
         try:
-            query_vector = (await vectors([query_text]))[0]
-            return await vector_store.query(_configured_vector_store(tenant), tenant=tenant, model=settings.embedding_model, vector=query_vector)
+            return await _knowledge_query(tenant, query_text, min(max(int(arguments.get("limit", 5)), 1), 10))
         except (httpx.HTTPError, ValueError, KeyError) as exc:
             raise HTTPException(502, "Knowledge search failed; check vector store and embedding configuration") from exc
     custom_tool = next((tool for tool in _custom_tools(db, tenant) if tool["id"] == name), None)

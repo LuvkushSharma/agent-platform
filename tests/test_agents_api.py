@@ -1,5 +1,6 @@
 """Agent run and bounded handoff API contract tests."""
 
+import asyncio
 import json
 
 from fastapi.testclient import TestClient
@@ -11,6 +12,7 @@ from cryptography.fernet import Fernet
 from agent_platform.api import agents as runtime
 from agent_platform.api.credential_vault import decrypt_credential
 from agent_platform.api import studio as knowledge
+from agent_platform.api.vector_store import PineconeAdapter
 from agent_platform.api.auth import issue_session
 from agent_platform.config import settings
 from agent_platform.main import app
@@ -153,7 +155,48 @@ def test_knowledge_document_can_be_indexed_listed_and_deleted(monkeypatch, tmp_p
         assert client.get("/api/v1/resources/documents", headers=headers).json() == []
         assert [call[0] for call in vector_calls] == ["upsert", "delete"]
         assert vector_calls[0][2]["tenant"] == "tenant-a"
+        assert vector_calls[0][2]["vectors"] is None
+        assert vector_calls[0][2]["model"] == "pinecone/llama-text-embed-v2"
         assert vector_calls[1][2]["tenant"] == "tenant-a"
+
+
+def test_pinecone_integrated_embedding_adapter_batches_documents_and_searches(monkeypatch):
+    adapter = PineconeAdapter({
+        "endpoint": "https://index.example.test",
+        "index": "knowledge",
+        "api_key": "secret",
+    })
+    calls = []
+
+    class Response:
+        def json(self):
+            return {"result": {"hits": [{
+                "_id": "doc-0",
+                "_score": 0.91,
+                "fields": {"chunk_text": "Useful passage", "document_id": "doc", "source": "Guide", "chunk": 0},
+            }]}}
+
+    async def request(method, url, **kwargs):
+        calls.append((method, url, kwargs))
+        return Response()
+
+    monkeypatch.setattr(adapter, "_request", request)
+    async def exercise_adapter():
+        assert adapter.uses_integrated_embeddings is True
+        await adapter.upsert(tenant="tenant-a", model=adapter.embedding_model, chunks=[f"chunk {i}" for i in range(97)], vectors=None, document_id="doc", source="Guide")
+        assert [len(call[2]["json_body"]["documents"]) for call in calls] == [96, 1]
+        assert calls[0][1].endswith("/namespaces/tenant-a/documents/upsert")
+        assert calls[0][2]["json_body"]["documents"][0]["chunk_text"] == "chunk 0"
+
+        results = await adapter.query(tenant="tenant-a", model=adapter.embedding_model, vector=None, query_text="How does it work?", limit=3)
+        assert results == [{"id": "doc-0", "score": 0.91, "payload": {"text": "Useful passage", "document_id": "doc", "source": "Guide", "chunk": 0}}]
+        assert calls[-1][2]["json_body"]["score_by"] == [{"type": "embed", "fields": ["chunk_text"], "query": "How does it work?"}]
+
+        await adapter.delete_document(tenant="tenant-a", document_id="doc")
+        assert calls[-1][1].endswith("/namespaces/tenant-a/documents/delete")
+        assert calls[-1][2]["json_body"] == {"filter": {"document_id": {"$eq": "doc"}}}
+
+    asyncio.run(exercise_adapter())
 
 
 def test_custom_http_tool_is_tenant_scoped_and_can_be_deleted(monkeypatch, tmp_path):

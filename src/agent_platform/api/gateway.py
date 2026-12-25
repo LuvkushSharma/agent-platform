@@ -105,7 +105,8 @@ async def list_tools(tenant: str = Depends(require_demo_tenant)) -> list[dict[st
         vector_reachable = bool(vector_config)
     except HTTPException:
         vector_reachable = False
-    knowledge_available = bool(settings.embedding_api_key.get_secret_value()) and bool(settings.embedding_model) and vector_reachable
+    integrated_embeddings = bool(vector_config and vector_store.uses_integrated_embeddings(vector_config))
+    knowledge_available = vector_reachable and (integrated_embeddings or (bool(settings.embedding_api_key.get_secret_value()) and bool(settings.embedding_model)))
     builtins = [
         {
             "id": "delegate_to_agent",

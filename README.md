@@ -11,8 +11,8 @@ flowchart LR
   W -->|Start and inspect| T[Temporal :7233]
   TW[Temporal worker] -->|Poll task queue| T
   TW -->|Agent/model activities| P
-  P -->|Configured embedding model| E[Embedding provider]
-  P -->|Provider adapter · tenant-filtered vectors| Q[Workspace Knowledge database<br/>Pinecone or Qdrant]
+  P -->|Qdrant: configured embedding model| E[Embedding provider]
+  P -->|Pinecone: integrated embedding or Qdrant vectors| Q[Workspace Knowledge database<br/>Pinecone or Qdrant]
   P -->|Private API key + tenant routing| M[Agentic Memory API :8002]
   MW[Memory extraction worker] -->|LLM and embeddings| E
   MW -->|Episode records and memory vectors| M
@@ -98,7 +98,7 @@ python -m pip install -e '.[dev]'
 cp -n .env.example .env
 ```
 
-Set `PLATFORM_SESSION_SIGNING_KEY` to a random value at least 32 characters long. Set the workflow service token as above. To use Knowledge, configure `EMBEDDING_BASE_URL`, `EMBEDDING_API_KEY`, and `EMBEDDING_MODEL`; the embedding endpoint must support the OpenAI-compatible `/embeddings` API. Sign in and choose Pinecone or Qdrant under **Settings → Choose a vector store**. Each workspace saves its provider endpoint, index/collection, and API key; the API key is encrypted using `PLATFORM_CREDENTIAL_ENCRYPTION_KEY` and never returned to the browser. `PINECONE_API_KEY` is an optional server-side fallback when saving a Pinecone connection. To run agents and AI workflow steps, configure a model provider, for example `STUDIO_LLM_BASE_URL`, `STUDIO_LLM_API_KEY` and `STUDIO_LLM_MODEL`. Agent profiles can also use server-configured OpenRouter or Google credentials.
+Set `PLATFORM_SESSION_SIGNING_KEY` to a random value at least 32 characters long. Set the workflow service token as above. Pinecone document indexes with integrated embedding do not need `EMBEDDING_BASE_URL`, `EMBEDDING_API_KEY`, or `EMBEDDING_MODEL`; create the Pinecone index with a string field named `chunk_text` configured for dense embedding with `llama-text-embed-v2`. Qdrant still needs the OpenAI-compatible embedding endpoint settings. Sign in and choose Pinecone or Qdrant under **Settings → Choose a vector store**. Each workspace saves its provider endpoint, index/collection, and API key; the API key is encrypted using `PLATFORM_CREDENTIAL_ENCRYPTION_KEY` and never returned to the browser. `PINECONE_API_KEY` is an optional server-side fallback when saving a Pinecone connection. To run agents and AI workflow steps, configure a model provider, for example `STUDIO_LLM_BASE_URL`, `STUDIO_LLM_API_KEY` and `STUDIO_LLM_MODEL`. Agent profiles can also use server-configured OpenRouter or Google credentials.
 
 ```bash
 python -m uvicorn agent_platform.main:app --reload --port 8001
@@ -119,9 +119,9 @@ Open [http://127.0.0.1:5173](http://127.0.0.1:5173). The console calls only the 
 
 ## Knowledge base
 
-Open **Settings** and choose a vector store before opening **Knowledge**. Pinecone uses the index host URL, index name, and API key; Qdrant uses its URL, collection name, and optional API key. The setup check validates the connection. Add a UTF-8 text, Markdown or CSV file (up to 200 KB in the browser) or paste text, then choose **Index document**. Northstar divides the text into overlapping sections, creates embeddings on the configured embedding provider, and stores vectors and source text in the selected vector store with tenant and document identifiers. Search returns ranked passages with source name, chunk number and similarity score. Use the document library to remove a source and its matching vectors. Switching stores does not copy existing vectors; re-index documents after changing providers.
+Open **Settings** and choose a vector store before opening **Knowledge**. Pinecone uses the index host URL, index name, and API key; Qdrant uses its URL, collection name, and optional API key. For Pinecone, create a document index whose `chunk_text` string field has dense embedding enabled with `llama-text-embed-v2` (the Starter integrated-embedding option). The setup check validates the connection and schema. Add a UTF-8 text, Markdown or CSV file (up to 200 KB in the browser) or paste text, then choose **Index document**. Northstar divides the text into overlapping sections; Pinecone embeds its `chunk_text` field, while Qdrant uses the configured embedding provider. Source text and document identifiers are stored in a tenant-specific Pinecone namespace or Qdrant collection. Search returns ranked passages with source name, chunk number and similarity score. Use the document library to remove a source and its matching chunks. Switching stores does not copy existing data; re-index documents after changing providers.
 
-The `/api/v1/knowledge/search` endpoint filters results by the authenticated tenant and embedding model. Agent profiles can select `search_knowledge` in Gateway; the agent tool uses the same tenant isolation. Vector store adapters implement one shared contract for connection checks, upserts, filtered queries, and document deletion; provider-specific HTTP details stay in the Qdrant and Pinecone adapters. Adding another provider means implementing that contract and registering its adapter, without changing Knowledge routes. Changing embedding models or stores requires re-indexing documents. Review your embedding and vector store providers' retention and data-use terms before indexing sensitive material.
+The `/api/v1/knowledge/search` endpoint scopes results to the authenticated tenant. Agent profiles can select `search_knowledge` in Gateway; the agent tool uses the same tenant isolation. Vector store adapters implement one shared contract for connection checks, upserts, queries, and document deletion; provider-specific HTTP details stay in the Qdrant and Pinecone adapters. Adding another provider means implementing that contract and registering its adapter, without changing Knowledge routes. Changing embedding models or stores requires re-indexing documents. Review your embedding and vector store providers' retention and data-use terms before indexing sensitive material.
 
 ## Workflow actions and execution notes
 
