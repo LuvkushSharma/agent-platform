@@ -2,6 +2,7 @@
 import json
 import uuid
 import asyncio
+import re
 from typing import Literal
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -27,6 +28,56 @@ CATALOG = [
 class Resource(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     config: dict = Field(default_factory=dict)
+
+
+class SkillImport(BaseModel):
+    markdown: str = Field(min_length=1, max_length=100_000)
+
+
+def parse_skill(markdown: str) -> tuple[str, str, str]:
+    """Read the small, safe subset of Agent Skills metadata Northstar uses."""
+    if "\x00" in markdown:
+        raise HTTPException(422, 'Skill file contains a null character')
+    match = re.match(r"\A---\r?\n(.*?)\r?\n---\r?\n(.*)\Z", markdown, re.S)
+    if not match:
+        raise HTTPException(422, 'SKILL.md must start with YAML frontmatter containing name and description')
+    metadata, instructions = match.groups()
+    values: dict[str, str] = {}
+    for line in metadata.splitlines():
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        key, separator, value = line.partition(':')
+        if separator and key.strip() in {'name', 'description'}:
+            values[key.strip()] = value.strip().strip("\"'")
+    name, description = values.get('name', ''), values.get('description', '')
+    if not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', name) or len(name) > 64:
+        raise HTTPException(422, 'Skill name must use lowercase letters, numbers, and hyphens (up to 64 characters)')
+    if not description or len(description) > 1024:
+        raise HTTPException(422, 'Skill description is required and must be at most 1024 characters')
+    instructions = instructions.strip()
+    if not instructions:
+        raise HTTPException(422, 'Skill instructions cannot be empty')
+    return name, description, instructions
+
+
+@router.get('/skills')
+def list_skills(tenant: str = Depends(require_demo_tenant)):
+    return platform_repository().list_resources(tenant, 'skills')
+
+
+@router.post('/skills', status_code=201)
+def import_skill(body: SkillImport, tenant: str = Depends(require_demo_tenant)):
+    name, description, instructions = parse_skill(body.markdown)
+    existing = platform_repository().list_resources(tenant, 'skills')
+    if any(item.get('config', {}).get('skill_name') == name for item in existing):
+        raise HTTPException(409, 'A Skill with this name already exists in this workspace')
+    return persist('skills', tenant, {'name': name, 'config': {'skill_name': name, 'description': description, 'instructions': instructions}})
+
+
+@router.delete('/skills/{skill_id}', status_code=204)
+def delete_skill(skill_id: str, tenant: str = Depends(require_demo_tenant)):
+    if not platform_repository().delete_resource(tenant, 'skills', skill_id):
+        raise HTTPException(404, 'Skill not found')
 
 @router.get('/resources/{kind}')
 def resources(kind: Literal['agents', 'tickets', 'documents', 'integrations'], tenant: str = Depends(require_demo_tenant)):

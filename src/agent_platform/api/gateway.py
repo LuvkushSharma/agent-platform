@@ -68,6 +68,129 @@ class HttpToolCreate(BaseModel):
         return value
 
 
+class McpServerCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+    url: str = Field(min_length=8, max_length=2000)
+    auth_header: str = Field(default="Authorization", min_length=1, max_length=100)
+    auth_secret: str | None = Field(default=None, max_length=4096, repr=False)
+
+    @field_validator("auth_secret")
+    @classmethod
+    def valid_secret(cls, value: str | None) -> str | None:
+        if value is not None and any(char in value for char in "\r\n\x00"):
+            raise ValueError("Credential cannot contain line breaks or null characters")
+        return value.strip() if value else None
+
+
+async def _public_endpoint(url: str) -> None:
+    validate_endpoint(url)
+    parsed = urlsplit(url)
+    if parsed.scheme != "https":
+        raise HTTPException(422, "MCP servers must use HTTPS")
+    try:
+        addresses = await asyncio.get_running_loop().getaddrinfo(parsed.hostname, parsed.port or 443, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise HTTPException(422, "MCP server hostname could not be resolved") from exc
+    if not addresses or any(not ipaddress.ip_address(item[4][0]).is_global for item in addresses):
+        raise HTTPException(403, "MCP server must resolve only to public IP addresses")
+
+
+async def _mcp_post(client: httpx.AsyncClient, url: str, headers: dict[str, str], payload: dict[str, object], request_id: int | None) -> tuple[dict[str, object], str | None]:
+    try:
+        response = await client.post(url, headers=headers, json=payload)
+        response.raise_for_status()
+        session_id = response.headers.get("mcp-session-id")
+        if request_id is None and response.status_code in {202, 204}:
+            return {}, session_id
+        content_type = response.headers.get("content-type", "")
+        if len(response.content) > 1_000_000:
+            raise HTTPException(502, "MCP server response is too large")
+        if "json" in content_type:
+            body = response.json()
+        elif "text/event-stream" in content_type:
+            body = None
+            for line in response.text.splitlines():
+                if not line.startswith("data:"):
+                    continue
+                try:
+                    event = json.loads(line[5:].strip())
+                except ValueError:
+                    continue
+                if isinstance(event, dict) and event.get("id") == request_id:
+                    body = event
+                    break
+            if body is None:
+                raise HTTPException(502, "MCP server did not return the requested JSON-RPC response")
+        else:
+            raise HTTPException(502, "MCP server returned an unsupported response type")
+    except HTTPException:
+        raise
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(502, f"MCP server returned HTTP {exc.response.status_code}") from exc
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(502, "Could not communicate with the MCP server") from exc
+    if request_id is None:
+        return {}, session_id
+    if not isinstance(body, dict) or body.get("jsonrpc") != "2.0" or body.get("id") != request_id:
+        raise HTTPException(502, "MCP server returned an invalid JSON-RPC response")
+    if body.get("error"):
+        raise HTTPException(502, "MCP server rejected the request")
+    result = body.get("result")
+    return (result if isinstance(result, dict) else {}), session_id
+
+
+async def _mcp_request(server: dict[str, object], method: str, params: dict[str, object] | None = None, request_id: int = 1) -> dict[str, object]:
+    config = server["config"]
+    url = str(config["url"])
+    await _public_endpoint(url)
+    headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json", "MCP-Protocol-Version": "2025-03-26"}
+    encrypted = config.get("auth_secret_encrypted")
+    if encrypted:
+        from agent_platform.api.credential_vault import decrypt_credential
+        headers[str(config.get("auth_header", "Authorization"))] = "Bearer " + decrypt_credential(str(encrypted))
+    payload = {"jsonrpc": "2.0", "id": request_id, "method": method}
+    if params is not None: payload["params"] = params
+    try:
+        async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
+            if method != "initialize":
+                init_payload = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "Northstar Studio", "version": "0.1.0"}}}
+                initialized, session_id = await _mcp_post(client, url, headers, init_payload, 1)
+                if not isinstance(initialized.get("protocolVersion"), str):
+                    raise HTTPException(502, "MCP server did not complete protocol initialization")
+                headers["MCP-Protocol-Version"] = str(initialized["protocolVersion"])
+                if session_id: headers["MCP-Session-Id"] = session_id
+                await _mcp_post(client, url, headers, {"jsonrpc": "2.0", "method": "notifications/initialized"}, None)
+            result, _ = await _mcp_post(client, url, headers, payload, request_id)
+    except HTTPException:
+        raise
+    return result
+
+
+async def _discover_mcp_tools(server: dict[str, object]) -> list[dict[str, object]]:
+    listed = await _mcp_request(server, "tools/list", {}, 2)
+    remote = listed.get("tools", [])
+    if not isinstance(remote, list) or len(remote) > 100:
+        raise HTTPException(502, "MCP server returned an invalid or oversized tool list")
+    tools = []
+    for item in remote:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not isinstance(item.get("inputSchema"), dict):
+            continue
+        try:
+            if len(json.dumps(item["inputSchema"], default=str)) > 20_000:
+                continue
+            validate_input_schema(item["inputSchema"])
+        except HTTPException:
+            continue
+        tools.append({"id": "mcp_" + uuid.uuid4().hex[:20], "name": str(item["name"])[:80], "description": str(item.get("description", "Remote MCP tool"))[:1000], "input_schema": item["inputSchema"], "remote_name": item["name"]})
+    return tools
+
+
+async def call_mcp_tool(server: dict[str, object], tool: dict[str, object], arguments: dict[str, object]) -> object:
+    result = await _mcp_request(server, "tools/call", {"name": tool["remote_name"], "arguments": arguments}, 3)
+    if len(json.dumps(result, default=str)) > 30_000:
+        return {"truncated": True, "result": json.dumps(result, default=str)[:30_000]}
+    return result
+
 def validate_endpoint(url: str) -> None:
     parsed = urlsplit(url)
     local_http = settings.app_env == "local" and parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
@@ -153,7 +276,54 @@ async def list_tools(tenant: str = Depends(require_demo_tenant)) -> list[dict[st
             "custom": True, "method": config["method"], "url": config["url"],
             "credential_configured": bool(encrypted or (reference and os.environ.get(reference))),
         })
+    for server in platform_repository().list_resources(tenant, "mcp_servers", newest_first=False):
+        for tool in server.get("config", {}).get("tools", []):
+            custom.append({"id": tool["id"], "name": tool["name"], "description": tool["description"], "available": True, "reason": None, "custom": True, "mcp": True, "server_name": server["name"], "credential_configured": bool(server["config"].get("auth_secret_encrypted"))})
     return [*builtins, *custom]
+
+
+@router.get("/mcp-servers")
+def list_mcp_servers(tenant: str = Depends(require_demo_tenant)) -> list[dict[str, object]]:
+    result = []
+    for server in platform_repository().list_resources(tenant, "mcp_servers"):
+        config = server.get("config", {})
+        result.append({"id": server["id"], "name": server["name"], "url": config.get("url"), "credential_configured": bool(config.get("auth_secret_encrypted")), "tools": [{key: value for key, value in tool.items() if key != "remote_name" and key != "input_schema"} for tool in config.get("tools", [])]})
+    return result
+
+
+@router.post("/mcp-servers", status_code=201)
+async def create_mcp_server(body: McpServerCreate, tenant: str = Depends(require_demo_tenant)) -> dict[str, object]:
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,99}", body.auth_header) or body.auth_header.casefold() in {"host", "content-length", "transfer-encoding", "connection", "cookie"}:
+        raise HTTPException(422, "Auth header must be a valid HTTP header name")
+    await _public_endpoint(body.url)
+    config: dict[str, object] = {"url": body.url, "auth_header": body.auth_header}
+    if body.auth_secret:
+        from agent_platform.api.credential_vault import encrypt_credential
+        config["auth_secret_encrypted"] = encrypt_credential(body.auth_secret)
+    server_id = "mcpserver_" + uuid.uuid4().hex[:16]
+    server: dict[str, object] = {"id": server_id, "name": body.name.strip(), "config": config}
+    tools = await _discover_mcp_tools(server)
+    config["tools"] = tools
+    from agent_platform.api.studio import persist
+    created = persist("mcp_servers", tenant, server)
+    return {"id": created["id"], "name": created["name"], "url": body.url, "credential_configured": bool(body.auth_secret), "tools": [{key: value for key, value in tool.items() if key != "remote_name" and key != "input_schema"} for tool in tools]}
+
+
+@router.post("/mcp-servers/{server_id}/refresh")
+async def refresh_mcp_server(server_id: str, tenant: str = Depends(require_demo_tenant)) -> dict[str, object]:
+    db = platform_repository()
+    server = db.get_resource(tenant, "mcp_servers", server_id)
+    if not server:
+        raise HTTPException(404, "MCP server not found")
+    server["config"]["tools"] = await _discover_mcp_tools(server)
+    db.update_resource(tenant, "mcp_servers", server_id, server)
+    return {"id": server_id, "name": server["name"], "url": server["config"]["url"], "tools": [{key: value for key, value in tool.items() if key != "remote_name" and key != "input_schema"} for tool in server["config"]["tools"]]}
+
+
+@router.delete("/mcp-servers/{server_id}", status_code=204)
+def delete_mcp_server(server_id: str, tenant: str = Depends(require_demo_tenant)) -> None:
+    if not platform_repository().delete_resource(tenant, "mcp_servers", server_id):
+        raise HTTPException(404, "MCP server not found")
 
 
 @router.post("/tools", status_code=201)
