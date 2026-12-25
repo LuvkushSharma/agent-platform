@@ -121,20 +121,23 @@ def test_knowledge_document_can_be_indexed_listed_and_deleted(monkeypatch, tmp_p
     _configure(monkeypatch, tmp_path)
     monkeypatch.setattr(settings, "embedding_api_key", SecretStr("embedding-test"))
     monkeypatch.setattr(settings, "embedding_model", "test-embed")
-    qdrant_calls = []
+    vector_calls = []
+    pinecone_config = {"provider": "pinecone", "endpoint": "https://index.example.test", "index": "knowledge", "api_key": "secret"}
 
     async def vectors(texts):
         assert texts == ["A useful handbook section."]
         return [[0.1, 0.2, 0.3]]
 
-    async def qdrant(method, path, body=None):
-        qdrant_calls.append((method, path, body))
-        if method == "GET":
-            return {"result": {"status": "green"}}
-        return {"result": {"status": "completed"}}
+    async def upsert(config, **kwargs):
+        vector_calls.append(("upsert", config, kwargs))
+
+    async def delete_document(config, **kwargs):
+        vector_calls.append(("delete", config, kwargs))
 
     monkeypatch.setattr(knowledge, "vectors", vectors)
-    monkeypatch.setattr(knowledge, "qdrant", qdrant)
+    monkeypatch.setattr(knowledge, "_configured_vector_store", lambda tenant: pinecone_config)
+    monkeypatch.setattr(knowledge.vector_store, "upsert", upsert)
+    monkeypatch.setattr(knowledge.vector_store, "delete_document", delete_document)
     with TestClient(app) as client:
         headers = _auth_headers()
         created = client.post("/api/v1/knowledge/documents", headers=headers, json={
@@ -148,9 +151,9 @@ def test_knowledge_document_can_be_indexed_listed_and_deleted(monkeypatch, tmp_p
         deleted = client.delete(f"/api/v1/knowledge/documents/{document['id']}", headers=headers)
         assert deleted.status_code == 204
         assert client.get("/api/v1/resources/documents", headers=headers).json() == []
-        delete_call = next(call for call in qdrant_calls if call[0] == "POST")
-        assert delete_call[1].startswith("/collections/")
-        assert delete_call[2]["filter"]["must"][0]["key"] == "tenant"
+        assert [call[0] for call in vector_calls] == ["upsert", "delete"]
+        assert vector_calls[0][2]["tenant"] == "tenant-a"
+        assert vector_calls[1][2]["tenant"] == "tenant-a"
 
 
 def test_custom_http_tool_is_tenant_scoped_and_can_be_deleted(monkeypatch, tmp_path):
@@ -204,11 +207,12 @@ def test_custom_tool_secret_is_encrypted_at_rest_and_never_returned(monkeypatch,
         })
     assert response.status_code == 201
     assert secret not in response.text
-    with knowledge.database() as db:
-        saved = db.execute("SELECT body FROM resources WHERE id=?", (response.json()["id"],)).fetchone()[0]
-    assert secret not in saved
-    assert "auth_secret_encrypted" in saved
-    encrypted = json.loads(saved)["config"]["auth_secret_encrypted"]
+    from agent_platform.persistence import platform_repository
+    saved = platform_repository().get_resource("tenant-a", "gateway_tools", response.json()["id"])
+    assert saved is not None
+    saved_text = json.dumps(saved)
+    assert secret not in saved_text
+    encrypted = saved["config"]["auth_secret_encrypted"]
     assert decrypt_credential(encrypted) == secret
 
 
@@ -275,6 +279,7 @@ def test_workflow_service_can_run_agent_with_signed_tenant_scope(monkeypatch, tm
 def test_memory_tool_is_allowlisted_scoped_and_traced(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
     calls = []
+    pinecone_config = {"provider": "pinecone", "endpoint": "https://index.example.test", "index": "knowledge", "api_key": "secret"}
     async def memory(method, path, *, tenant, body=None, **kwargs):
         calls.append((method, path, tenant, body))
         return {"results": [{"content": "Prefers concise answers."}]}
@@ -315,14 +320,16 @@ def test_unselected_tool_cannot_be_called(monkeypatch, tmp_path):
 def test_knowledge_tool_filters_by_tenant_and_saves_result_trace(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
     calls = []
+    pinecone_config = {"provider": "pinecone", "endpoint": "https://index.example.test", "index": "knowledge", "api_key": "secret"}
     async def embed(texts):
         assert texts == ["late shipment policy"]
         return [[0.1, 0.2]]
-    async def search(method, path, body=None):
-        calls.append((method, path, body))
-        return {"result": {"points": [{"score": 0.9, "payload": {"tenant": "tenant-a", "text": "Notify the carrier."}}]}}
+    async def search(config, **kwargs):
+        calls.append((config, kwargs))
+        return [{"score": 0.9, "payload": {"tenant": "tenant-a", "text": "Notify the carrier."}}]
     monkeypatch.setattr(runtime, "vectors", embed)
-    monkeypatch.setattr(runtime, "qdrant", search)
+    monkeypatch.setattr(runtime, "_configured_vector_store", lambda tenant: pinecone_config)
+    monkeypatch.setattr(runtime.vector_store, "query", search)
     monkeypatch.setattr(settings, "embedding_model", "embed-model")
     with TestClient(app) as client:
         headers = _auth_headers()
@@ -338,8 +345,8 @@ def test_knowledge_tool_filters_by_tenant_and_saves_result_trace(monkeypatch, tm
         monkeypatch.setattr(runtime, "request_model", model)
         response = client.post(f"/api/v1/agents/{agent_id}/runs", headers=headers, json={"message": "What does policy say?"})
     assert response.status_code == 201
-    must = calls[0][2]["filter"]["must"]
-    assert {item["key"]: item["match"]["value"] for item in must} == {"tenant": "tenant-a", "model": "embed-model"}
+    assert calls[0][1]["tenant"] == "tenant-a"
+    assert calls[0][1]["model"] == "embed-model"
     assert response.json()["trace"][0]["tool_calls"][0]["output"][0]["payload"]["text"] == "Notify the carrier."
 
 
@@ -352,6 +359,10 @@ def test_gateway_catalog_reports_service_availability(monkeypatch, tmp_path):
     async def reachable(url):
         return True
     monkeypatch.setattr(gateway, "_service_reachable", reachable)
+    monkeypatch.setattr(gateway.vector_store, "get_config", lambda tenant: {"provider": "pinecone", "endpoint": "https://index.example.test", "index": "knowledge", "api_key": "secret"})
+    async def vector_ready(config):
+        return None
+    monkeypatch.setattr(gateway.vector_store, "check_connection", vector_ready)
     with TestClient(app) as client:
         result = client.get("/api/v1/gateway/tools", headers=_auth_headers())
     assert result.status_code == 200

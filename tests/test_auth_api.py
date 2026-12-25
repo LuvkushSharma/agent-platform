@@ -4,6 +4,8 @@ from fastapi.testclient import TestClient
 from fastapi import HTTPException
 from pydantic import SecretStr
 import pytest
+import re
+from urllib.parse import parse_qs, urlsplit
 
 from agent_platform.api.auth import issue_session, verify_session
 from agent_platform.config import settings
@@ -17,6 +19,15 @@ def configure_login(monkeypatch):
     monkeypatch.setattr(settings, "platform_session_signing_key", SecretStr("s" * 48))
     monkeypatch.setattr(settings, "platform_session_ttl_seconds", 3600)
     monkeypatch.setattr(settings, "platform_demo_tenant_id", "workspace-one")
+    monkeypatch.setattr(settings, "resend_api_key", SecretStr(""))
+
+
+class CapturingEmailSender:
+    def __init__(self):
+        self.messages = []
+
+    def send(self, **message):
+        self.messages.append(message)
 
 
 def test_login_issues_bearer_and_me_returns_server_tenant(monkeypatch):
@@ -84,3 +95,33 @@ def test_signup_rejects_duplicate_email_and_short_password(monkeypatch, tmp_path
     assert first.status_code == 201
     assert duplicate.status_code == 409
     assert short.status_code == 422
+
+
+def test_signup_verification_and_password_recovery(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    configure_login(monkeypatch)
+    from agent_platform.api import auth_limits
+    auth_limits._attempts.clear()
+    monkeypatch.setattr(settings, "resend_api_key", SecretStr("re_test_key"))
+    from agent_platform.api import auth
+    sender = CapturingEmailSender()
+    monkeypatch.setattr(auth, "get_email_sender", lambda: sender)
+    with TestClient(app) as client:
+        signup = client.post("/api/v1/auth/signup", json={"email": "verify@example.local", "password": "a-long-local-password"})
+        assert signup.status_code == 202
+        assert "workspace" in sender.messages[-1]["subject"].casefold()
+        verify_url = re.search(r'href="([^"]+)"', sender.messages[-1]["html"]).group(1)
+        verify_token = parse_qs(urlsplit(verify_url).query)["verify_email"][0]
+        verified = client.post("/api/v1/auth/verify-email", json={"token": verify_token})
+        assert verified.status_code == 200
+        assert client.post("/api/v1/auth/verify-email", json={"token": verify_token}).status_code == 400
+        assert client.post("/api/v1/auth/login", json={"email": "verify@example.local", "password": "a-long-local-password"}).status_code == 200
+
+        forgot = client.post("/api/v1/auth/forgot-password", json={"email": "verify@example.local"})
+        assert forgot.status_code == 200
+        reset_url = re.search(r'href="([^"]+)"', sender.messages[-1]["html"]).group(1)
+        reset_token = parse_qs(urlsplit(reset_url).query)["reset_password"][0]
+        reset = client.post("/api/v1/auth/reset-password", json={"token": reset_token, "new_password": "a-different-long-password"})
+        assert reset.status_code == 200
+        assert client.post("/api/v1/auth/reset-password", json={"token": reset_token, "new_password": "another-long-password"}).status_code == 400
+        assert client.post("/api/v1/auth/login", json={"email": "verify@example.local", "password": "a-different-long-password"}).status_code == 200

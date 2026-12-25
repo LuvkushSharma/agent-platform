@@ -39,6 +39,9 @@ class Settings(BaseSettings):
     mongo_db_user_password: SecretStr = SecretStr("")
     mongo_db_name: str = "northstar"
     google_oauth_client_id: str = ""
+    resend_api_key: SecretStr = SecretStr("")
+    resend_from_email: str = "Northstar <onboarding@resend.dev>"
+    console_public_url: str = "http://127.0.0.1:5173"
     workflow_management_base_url: str = "http://127.0.0.1:8000"
     workflow_management_service_token: SecretStr = SecretStr("")
     workflow_management_timeout_seconds: float = 5.0

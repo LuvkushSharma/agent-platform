@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 import httpx
 
 from pydantic import SecretStr
+import pytest
 
 from agent_platform.api.auth import issue_session
 from agent_platform.config import settings
@@ -56,9 +57,9 @@ def test_legacy_plain_bearer_key_is_not_accepted(monkeypatch):
 
 def test_workflow_api_rejects_local_sessions_outside_local(monkeypatch):
     monkeypatch.setattr(settings, "app_env", "production")
-    with TestClient(app) as client:
-        response = client.get("/api/v1/workflows", headers=_auth_headers())
-    assert response.status_code == 503
+    with pytest.raises(RuntimeError, match="PLATFORM_STORAGE_PROVIDER=mongodb"):
+        with TestClient(app):
+            pass
 
 
 def test_workflow_creation_forwards_graph_to_internal_service(monkeypatch):

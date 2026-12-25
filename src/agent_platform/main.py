@@ -12,6 +12,7 @@ from agent_platform.api.auth import router as auth_router
 from agent_platform.api.agents import router as agents_router
 from agent_platform.api.gateway import router as gateway_router
 from agent_platform.api.auth_limits import auth_request_limited
+from agent_platform.accounts import account_repository
 from agent_platform.config import settings
 from agent_platform.persistence import platform_repository
 
@@ -21,8 +22,15 @@ async def lifespan(app: FastAPI):
     if settings.app_env != "local":
         if settings.platform_storage_provider.strip().casefold() != "mongodb":
             raise RuntimeError("Hosted Northstar requires PLATFORM_STORAGE_PROVIDER=mongodb")
+        if len(settings.platform_session_signing_key.get_secret_value()) < 32:
+            raise RuntimeError("Hosted Northstar requires a 32-character or longer PLATFORM_SESSION_SIGNING_KEY")
+        if not settings.resend_api_key.get_secret_value().strip():
+            raise RuntimeError("Hosted Northstar requires RESEND_API_KEY for account verification and password recovery")
+        if not settings.resend_from_email.strip() or "@resend.dev" in settings.resend_from_email.casefold():
+            raise RuntimeError("Hosted Northstar requires RESEND_FROM_EMAIL on a verified sending domain")
         if len(settings.platform_credential_encryption_key.get_secret_value()) < 32:
             raise RuntimeError("Hosted Northstar requires PLATFORM_CREDENTIAL_ENCRYPTION_KEY")
+        account_repository().check_connection()
         platform_repository().check_connection()
     app.state.workflow_client = httpx.AsyncClient(timeout=settings.workflow_management_timeout_seconds)
     try:
@@ -63,7 +71,11 @@ else:
 
 @app.middleware("http")
 async def security_headers_and_auth_throttle(request: Request, call_next):  # type: ignore[no-untyped-def]
-    if request.url.path in {"/api/v1/auth/login", "/api/v1/auth/signup", "/api/v1/auth/google"}:
+    if request.url.path in {
+        "/api/v1/auth/login", "/api/v1/auth/signup", "/api/v1/auth/google",
+        "/api/v1/auth/verify-email", "/api/v1/auth/resend-verification",
+        "/api/v1/auth/forgot-password", "/api/v1/auth/reset-password",
+    }:
         client_id = request.client.host if request.client else "unknown"
         if auth_request_limited(client_id):
             response = JSONResponse({"detail": "Too many sign-in or sign-up attempts. Wait one minute and try again."}, status_code=429)

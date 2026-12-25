@@ -23,6 +23,13 @@ class VectorStoreInput(BaseModel):
     index: str = Field(min_length=1, max_length=255)
     api_key: str | None = Field(default=None, repr=False)
 
+    @field_validator("provider")
+    @classmethod
+    def hosted_uses_pinecone(cls, value: str) -> str:
+        if settings.app_env != "local" and value != "pinecone":
+            raise ValueError("Hosted Northstar knowledge storage requires Pinecone")
+        return value
+
     @field_validator("endpoint")
     @classmethod
     def validate_endpoint(cls, value: str) -> str:
@@ -135,7 +142,7 @@ class QdrantAdapter(HttpStoreAdapter):
 
 class PineconeAdapter(HttpStoreAdapter):
     def _headers(self) -> dict[str, str]:
-        return {"Api-Key": self.api_key, "X-Pinecone-Api-Version": "2025-10"}
+        return {"Api-Key": self.api_key, "X-Pinecone-Api-Version": "2026-10"}
 
     async def check_connection(self) -> None:
         try:

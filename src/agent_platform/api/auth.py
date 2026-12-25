@@ -9,12 +9,15 @@ import secrets
 import sqlite3
 import time
 import uuid
+from datetime import UTC, datetime, timedelta
+from urllib.parse import urlencode
 
-from fastapi import APIRouter, Header, HTTPException, status
+from fastapi import APIRouter, Header, HTTPException, Response, status
 from pydantic import BaseModel, Field, field_validator
 
 from agent_platform.accounts import AccountConflict, SQLiteAccountRepository, account_repository
 from agent_platform.config import settings
+from agent_platform.email_service import get_email_sender, password_reset_email, verification_email
 
 router = APIRouter(prefix="/api/v1/auth", tags=["authentication"])
 _UNAUTHORIZED = HTTPException(
@@ -43,6 +46,23 @@ class SignupRequest(LoginRequest):
 
 class GoogleLoginRequest(BaseModel):
     credential: str = Field(min_length=20, max_length=8192, repr=False)
+
+
+class TokenRequest(BaseModel):
+    token: str = Field(min_length=20, max_length=512, repr=False)
+
+
+class ResetPasswordRequest(TokenRequest):
+    new_password: str = Field(min_length=10, max_length=1024, repr=False)
+
+
+class EmailRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value: str) -> str:
+        return LoginRequest.validate_email(value)
 
 
 def _b64encode(value: bytes) -> str:
@@ -125,36 +145,109 @@ def _session(email: str, tenant_id: str) -> dict[str, object]:
     }
 
 
-@router.post("/signup", status_code=201)
-def signup(request: SignupRequest) -> dict[str, object]:
-    """Create a local account and a private tenant/workspace."""
-    if settings.app_env != "local":
-        raise HTTPException(404, "Local registration is only available in local development")
-    tenant_id = "tenant-" + uuid.uuid4().hex
+def _email_enabled() -> bool:
+    return bool(settings.resend_api_key.get_secret_value().strip())
+
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _send_account_email(email: str, token: str, *, reset: bool) -> None:
+    query = urlencode({"reset_password" if reset else "verify_email": token})
+    url = f"{settings.console_public_url.rstrip('/')}/?{query}"
+    subject, html, text = password_reset_email(url) if reset else verification_email(url)
     try:
-        account_repository().create_password_account(request.email, tenant_id, _hash_password(request.password))
+        get_email_sender().send(to=email, subject=subject, html=html, text=text)
+    except Exception as exc:
+        raise HTTPException(503, "Account email could not be sent. Check the email service configuration and try again.") from exc
+
+
+@router.post("/signup", status_code=201)
+def signup(request: SignupRequest, response: Response) -> dict[str, object]:
+    """Create an account and private tenant; hosted accounts require email confirmation."""
+    if settings.app_env != "local" and settings.platform_storage_provider.strip().casefold() != "mongodb":
+        raise HTTPException(503, "Hosted registration requires MongoDB persistence")
+    verification_required = settings.app_env != "local" or _email_enabled()
+    if verification_required and not _email_enabled():
+        raise HTTPException(503, "Email verification is not configured on this platform")
+    tenant_id = "tenant-" + uuid.uuid4().hex
+    token = secrets.token_urlsafe(32) if verification_required else None
+    now = datetime.now(UTC)
+    try:
+        account_repository().create_password_account(
+            request.email, tenant_id, _hash_password(request.password),
+            email_verified=not verification_required,
+            verification_token_hash=_token_hash(token) if token else None,
+            verification_expires_at=now + timedelta(hours=24) if token else None,
+        )
     except AccountConflict as exc:
         raise HTTPException(409, "An account with this email already exists") from exc
+    if token:
+        _send_account_email(request.email, token, reset=False)
+        response.status_code = status.HTTP_202_ACCEPTED
+        return {"message": "Check your inbox for a link to verify your Northstar account."}
     return _session(request.email, tenant_id)
 
 
 @router.post("/login")
 def login(request: LoginRequest) -> dict[str, object]:
     """Verify a persisted local account and issue a tenant-scoped session."""
-    if settings.app_env != "local":
-        raise HTTPException(404, "Local sign-in is only available in local development")
     row = account_repository().find_by_email(request.email)
     if row is not None:
         tenant_id, password_hash = row.get("tenant_id"), row.get("password_hash")
         if password_hash and _password_matches(request.password, str(password_hash)):
+            if row.get("email_verified", True) is not True and row.get("email_verified", True) != 1:
+                raise HTTPException(403, "Confirm your email before signing in. You can request a new verification link.")
             return _session(request.email, tenant_id)
         raise _UNAUTHORIZED
     # Keep the original operator-configured account available for migration.
     expected_email = settings.platform_local_email.strip().casefold()
     expected_password = settings.platform_local_password.get_secret_value()
-    if expected_email and expected_password and secrets.compare_digest(request.email, expected_email) and secrets.compare_digest(request.password, expected_password):
+    if settings.app_env == "local" and expected_email and expected_password and secrets.compare_digest(request.email, expected_email) and secrets.compare_digest(request.password, expected_password):
         return _session(request.email, settings.platform_demo_tenant_id)
     raise _UNAUTHORIZED
+
+
+@router.post("/verify-email")
+def verify_email(request: TokenRequest) -> dict[str, object]:
+    row = account_repository().consume_email_verification(_token_hash(request.token), datetime.now(UTC))
+    if row is None:
+        raise HTTPException(400, "This verification link is invalid or expired. Request a new one and try again.")
+    return _session(str(row["email"]), str(row["tenant_id"]))
+
+
+@router.post("/resend-verification")
+def resend_verification(request: EmailRequest) -> dict[str, str]:
+    if not _email_enabled():
+        raise HTTPException(503, "Account email is not configured on this platform")
+    email = request.email
+    row = account_repository().find_by_email(email)
+    if row and row.get("email_verified", True) in (False, 0) and row.get("password_hash"):
+        token = secrets.token_urlsafe(32)
+        if account_repository().set_verification_token(email, _token_hash(token), datetime.now(UTC) + timedelta(hours=24)):
+            _send_account_email(email, token, reset=False)
+    return {"message": "If an unverified account exists, a fresh verification link has been sent."}
+
+
+@router.post("/forgot-password")
+def forgot_password(request: EmailRequest) -> dict[str, str]:
+    if not _email_enabled():
+        raise HTTPException(503, "Account email is not configured on this platform")
+    row = account_repository().find_by_email(request.email)
+    if row and row.get("email_verified", True) in (True, 1) and row.get("password_hash"):
+        token = secrets.token_urlsafe(32)
+        if account_repository().set_password_reset_token(request.email, _token_hash(token), datetime.now(UTC) + timedelta(minutes=30)):
+            _send_account_email(request.email, token, reset=True)
+    return {"message": "If a verified account exists for this email, a password reset link has been sent."}
+
+
+@router.post("/reset-password")
+def reset_password(request: ResetPasswordRequest) -> dict[str, str]:
+    updated = account_repository().reset_password(_token_hash(request.token), _hash_password(request.new_password), datetime.now(UTC))
+    if not updated:
+        raise HTTPException(400, "This password reset link is invalid, expired, or already used.")
+    return {"message": "Your password has been updated. Sign in with your new password."}
 
 
 @router.post("/google")
