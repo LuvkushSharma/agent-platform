@@ -24,10 +24,6 @@ async def lifespan(app: FastAPI):
             raise RuntimeError("Hosted Northstar requires PLATFORM_STORAGE_PROVIDER=mongodb")
         if len(settings.platform_session_signing_key.get_secret_value()) < 32:
             raise RuntimeError("Hosted Northstar requires a 32-character or longer PLATFORM_SESSION_SIGNING_KEY")
-        if not settings.resend_api_key.get_secret_value().strip():
-            raise RuntimeError("Hosted Northstar requires RESEND_API_KEY for account verification and password recovery")
-        if not settings.resend_from_email.strip() or "@resend.dev" in settings.resend_from_email.casefold():
-            raise RuntimeError("Hosted Northstar requires RESEND_FROM_EMAIL on a verified sending domain")
         if len(settings.platform_credential_encryption_key.get_secret_value()) < 32:
             raise RuntimeError("Hosted Northstar requires PLATFORM_CREDENTIAL_ENCRYPTION_KEY")
         account_repository().check_connection()
@@ -73,8 +69,6 @@ else:
 async def security_headers_and_auth_throttle(request: Request, call_next):  # type: ignore[no-untyped-def]
     if request.url.path in {
         "/api/v1/auth/login", "/api/v1/auth/signup", "/api/v1/auth/google",
-        "/api/v1/auth/verify-email", "/api/v1/auth/resend-verification",
-        "/api/v1/auth/forgot-password", "/api/v1/auth/reset-password",
     }:
         client_id = request.client.host if request.client else "unknown"
         if auth_request_limited(client_id):
