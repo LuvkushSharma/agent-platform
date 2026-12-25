@@ -182,6 +182,21 @@ def signup(request: SignupRequest, response: Response) -> dict[str, object]:
             verification_expires_at=now + timedelta(hours=24) if token else None,
         )
     except AccountConflict as exc:
+        existing = account_repository().find_by_email(request.email)
+        if (
+            verification_required
+            and existing is not None
+            and existing.get("email_verified", True) in (False, 0)
+            and existing.get("password_hash")
+            and _password_matches(request.password, str(existing["password_hash"]))
+        ):
+            retry_token = secrets.token_urlsafe(32)
+            if account_repository().set_verification_token(
+                request.email, _token_hash(retry_token), now + timedelta(hours=24)
+            ):
+                _send_account_email(request.email, retry_token, reset=False)
+                response.status_code = status.HTTP_202_ACCEPTED
+                return {"message": "A fresh verification link was sent to your inbox."}
         raise HTTPException(409, "An account with this email already exists") from exc
     if token:
         _send_account_email(request.email, token, reset=False)

@@ -107,6 +107,19 @@ def test_signup_verification_and_password_recovery(monkeypatch, tmp_path):
     sender = CapturingEmailSender()
     monkeypatch.setattr(auth, "get_email_sender", lambda: sender)
     with TestClient(app) as client:
+        pending = client.post("/api/v1/auth/signup", json={"email": "pending@example.local", "password": "a-long-local-password"})
+        assert pending.status_code == 202
+        first_pending_url = re.search(r'href="([^"]+)"', sender.messages[-1]["html"]).group(1)
+        first_pending_token = parse_qs(urlsplit(first_pending_url).query)["verify_email"][0]
+        retried_pending = client.post("/api/v1/auth/signup", json={"email": "pending@example.local", "password": "a-long-local-password"})
+        assert retried_pending.status_code == 202
+        assert "fresh verification" in retried_pending.json()["message"].casefold()
+        assert client.post("/api/v1/auth/verify-email", json={"token": first_pending_token}).status_code == 400
+        latest_pending_url = re.search(r'href="([^"]+)"', sender.messages[-1]["html"]).group(1)
+        latest_pending_token = parse_qs(urlsplit(latest_pending_url).query)["verify_email"][0]
+        assert client.post("/api/v1/auth/verify-email", json={"token": latest_pending_token}).status_code == 200
+        auth_limits._attempts.clear()
+
         signup = client.post("/api/v1/auth/signup", json={"email": "verify@example.local", "password": "a-long-local-password"})
         assert signup.status_code == 202
         assert "workspace" in sender.messages[-1]["subject"].casefold()
