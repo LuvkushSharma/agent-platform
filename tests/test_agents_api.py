@@ -363,17 +363,10 @@ def test_unselected_tool_cannot_be_called(monkeypatch, tmp_path):
 def test_knowledge_tool_filters_by_tenant_and_saves_result_trace(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
     calls = []
-    pinecone_config = {"provider": "pinecone", "endpoint": "https://index.example.test", "index": "knowledge", "api_key": "secret"}
-    async def embed(texts):
-        assert texts == ["late shipment policy"]
-        return [[0.1, 0.2]]
-    async def search(config, **kwargs):
-        calls.append((config, kwargs))
-        return [{"score": 0.9, "payload": {"tenant": "tenant-a", "text": "Notify the carrier."}}]
-    monkeypatch.setattr(runtime, "vectors", embed)
-    monkeypatch.setattr(runtime, "_configured_vector_store", lambda tenant: pinecone_config)
-    monkeypatch.setattr(runtime.vector_store, "query", search)
-    monkeypatch.setattr(settings, "embedding_model", "embed-model")
+    async def knowledge_query(tenant, query, limit):
+        calls.append((tenant, query, limit))
+        return [{"score": 0.9, "payload": {"tenant": tenant, "text": "Notify the carrier."}}]
+    monkeypatch.setattr(runtime, "_knowledge_query", knowledge_query)
     with TestClient(app) as client:
         headers = _auth_headers()
         agent_id = _create_agent(client, "Knowledge user", "Search policy", ["search_knowledge"])
@@ -388,8 +381,7 @@ def test_knowledge_tool_filters_by_tenant_and_saves_result_trace(monkeypatch, tm
         monkeypatch.setattr(runtime, "request_model", model)
         response = client.post(f"/api/v1/agents/{agent_id}/runs", headers=headers, json={"message": "What does policy say?"})
     assert response.status_code == 201
-    assert calls[0][1]["tenant"] == "tenant-a"
-    assert calls[0][1]["model"] == "embed-model"
+    assert calls == [("tenant-a", "late shipment policy", 5)]
     assert response.json()["trace"][0]["tool_calls"][0]["output"][0]["payload"]["text"] == "Notify the carrier."
 
 
