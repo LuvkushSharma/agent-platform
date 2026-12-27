@@ -54,15 +54,22 @@ if settings.app_env == "local":
     )
 else:
     import os
-    origins = [origin.strip() for origin in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",") if origin.strip()]
-    if origins:
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=origins,
-            allow_credentials=False,
-            allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-            allow_headers=["Authorization", "Content-Type"],
-        )
+    # Keep the deployed first-party console usable even if the optional CORS
+    # setting was missed during Render setup. Additional origins can be added
+    # with a comma-separated CORS_ALLOWED_ORIGINS value.
+    origins = ["https://agent-platform-console.onrender.com"]
+    origins.extend(
+        origin.strip()
+        for origin in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",")
+        if origin.strip()
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(dict.fromkeys(origins)),
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
 
 
 @app.middleware("http")
