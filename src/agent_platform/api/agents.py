@@ -22,6 +22,7 @@ MAX_HANDOFF_DEPTH = 4
 MAX_MODEL_TURNS = 8
 MAX_HANDOFFS_PER_RUN = 8
 MAX_TOOL_CALLS_PER_RUN = 12
+MAX_MEMORY_EPISODE_CONTENT = 50_000
 
 
 class AgentRunRequest(BaseModel):
@@ -220,6 +221,59 @@ async def _dispatch_tool(
     raise HTTPException(403, "This tool is not enabled for the agent")
 
 
+async def _capture_agent_run(
+    profile: dict[str, Any],
+    request: AgentRunRequest,
+    tenant: str,
+    run_id: str,
+    output: str,
+) -> dict[str, Any]:
+    """Submit a completed agent conversation when Agentic Memory is enabled."""
+    config = profile.get("config", {})
+    memory_types = config.get("memory_types", [])
+    allowed_memory_types = {"episodic", "semantic", "procedural"}
+    selected_memory_types = [
+        memory_type for memory_type in memory_types
+        if isinstance(memory_type, str) and memory_type in allowed_memory_types
+    ] if isinstance(memory_types, list) else []
+    if config.get("memory_enabled") is not True or not selected_memory_types:
+        return {"status": "disabled"}
+
+    content = f"User:\n{request.message}\n\nAssistant:\n{output}"
+    if len(content) > MAX_MEMORY_EPISODE_CONTENT:
+        content = content[: MAX_MEMORY_EPISODE_CONTENT - 32] + "\n[conversation truncated]"
+    body = {
+        "scope": {
+            key: value
+            for key, value in {
+                "user_id": request.user_id,
+                "agent_id": profile["id"],
+                "session_id": request.session_id,
+            }.items()
+            if value
+        },
+        "source": "conversation",
+        "content": content,
+        "metadata": {
+            "capture_source": "agent_run",
+            "agent_run_id": run_id,
+            "agent_name": profile.get("name", "Agent"),
+            "memory_types": selected_memory_types,
+        },
+    }
+    try:
+        submitted = await _memory_call("POST", "/v1/episodes", tenant=tenant, body=body)
+    except Exception:
+        # Memory is an optional downstream service. A temporary outage must not
+        # turn a successfully completed chat into a failed agent run.
+        return {"status": "failed"}
+    return {
+        "status": "submitted",
+        "episode_id": submitted.get("episode_id") if isinstance(submitted, dict) else None,
+        "operation_id": submitted.get("operation_id") if isinstance(submitted, dict) else None,
+    }
+
+
 async def _run_agent(
     db: PlatformRepository,
     tenant: str,
@@ -238,11 +292,15 @@ async def _run_agent(
 
     active_profiles = [item for item in _active_profiles(db, tenant) if item["id"] not in (*stack, agent_id)]
     requested_tools = profile.get("config", {}).get("tools", [])
+    config = profile.get("config", {})
     custom_tools = _custom_tools(db, tenant)
-    allowed_tools = {"delegate_to_agent", "search_memory", "search_knowledge", *(tool["id"] for tool in custom_tools)}
+    memory_types = config.get("memory_types", [])
+    allow_memory = config.get("memory_enabled") is True and isinstance(memory_types, list) and bool(memory_types)
+    allowed_tools = {"delegate_to_agent", "search_knowledge", *(tool["id"] for tool in custom_tools)}
+    if allow_memory:
+        allowed_tools.add("search_memory")
     selected = set(tool for tool in requested_tools if tool in allowed_tools) if isinstance(requested_tools, list) else set()
     available = active_profiles if "delegate_to_agent" in selected else []
-    config = profile.get("config", {})
     skill_ids = config.get("skill_ids", [])
     skills = [skill for skill in db.list_resources(tenant, "skills") if isinstance(skill_ids, list) and skill.get("id") in skill_ids]
     skill_context = "\n\n".join(
@@ -319,6 +377,7 @@ async def run_agent(
         "input": request.model_dump(), "output": output, "trace": trace,
         "created_at": datetime.now(UTC).isoformat(),
     }
+    run["memory_capture"] = await _capture_agent_run(profile, request, tenant, run["id"], output)
     db.create_agent_run(tenant, agent_id, run)
     return run
 
@@ -341,6 +400,7 @@ async def run_agent_from_workflow(
         "input": request.model_dump(), "output": output, "trace": trace,
         "created_at": datetime.now(UTC).isoformat(),
     }
+    run["memory_capture"] = await _capture_agent_run(profile, request, tenant, run["id"], output)
     db.create_agent_run(tenant, agent_id, run)
     return run
 

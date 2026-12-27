@@ -29,11 +29,11 @@ def _auth_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {issue_session('developer@example.local', 'tenant-a')}"}
 
 
-def _create_agent(client: TestClient, name: str, prompt: str, tools=None) -> str:
+def _create_agent(client: TestClient, name: str, prompt: str, tools=None, memory_enabled: bool = False) -> str:
     response = client.post(
         "/api/v1/resources/agents",
         headers=_auth_headers(),
-        json={"name": name, "config": {"system_prompt": prompt, "status": "draft", "tools": tools if tools is not None else ["delegate_to_agent"]}},
+        json={"name": name, "config": {"system_prompt": prompt, "status": "draft", "tools": tools if tools is not None else ["delegate_to_agent"], "memory_enabled": memory_enabled, "memory_types": ["episodic", "semantic", "procedural"] if memory_enabled else []}},
     )
     assert response.status_code == 201
     return response.json()["id"]
@@ -325,11 +325,13 @@ def test_memory_tool_is_allowlisted_scoped_and_traced(monkeypatch, tmp_path):
     pinecone_config = {"provider": "pinecone", "endpoint": "https://index.example.test", "index": "knowledge", "api_key": "secret"}
     async def memory(method, path, *, tenant, body=None, **kwargs):
         calls.append((method, path, tenant, body))
+        if path == "/v1/episodes":
+            return {"episode_id": "episode-1", "operation_id": "operation-1", "status": "pending"}
         return {"results": [{"content": "Prefers concise answers."}]}
     monkeypatch.setattr(runtime, "_memory_call", memory)
     with TestClient(app) as client:
         headers = _auth_headers()
-        agent_id = _create_agent(client, "Memory user", "Use memory", ["search_memory"])
+        agent_id = _create_agent(client, "Memory user", "Use memory", ["search_memory"], memory_enabled=True)
         client.post(f"/api/v1/agents/{agent_id}/activate", headers=headers)
         responses = iter([
             {"tool_calls": [{"id": "memory-1", "function": {"name": "search_memory", "arguments": json.dumps({"query": "response style"})}}]},
@@ -341,9 +343,68 @@ def test_memory_tool_is_allowlisted_scoped_and_traced(monkeypatch, tmp_path):
         monkeypatch.setattr(runtime, "request_model", model)
         response = client.post(f"/api/v1/agents/{agent_id}/runs", headers=headers, json={"message": "How should I respond?", "user_id": "user-7", "session_id": "session-3"})
     assert response.status_code == 201
-    assert calls[0][2] == "tenant-a"
-    assert calls[0][3]["scope"] == {"user_id": "user-7", "agent_id": agent_id, "session_id": "session-3"}
+    search_call = next(call for call in calls if call[1] == "/v1/memories/search")
+    capture_call = next(call for call in calls if call[1] == "/v1/episodes")
+    assert search_call[2] == "tenant-a"
+    assert search_call[3]["scope"] == {"user_id": "user-7", "agent_id": agent_id, "session_id": "session-3"}
     assert response.json()["trace"][0]["tool_calls"][0]["output"]["results"][0]["content"] == "Prefers concise answers."
+    assert capture_call[2] == "tenant-a"
+    assert capture_call[3]["scope"] == {"user_id": "user-7", "agent_id": agent_id, "session_id": "session-3"}
+    assert capture_call[3]["source"] == "conversation"
+    assert capture_call[3]["metadata"]["memory_types"] == ["episodic", "semantic", "procedural"]
+    assert "User:\nHow should I respond?" in capture_call[3]["content"]
+    assert "Assistant:\nThe user prefers concise answers." in capture_call[3]["content"]
+    assert response.json()["memory_capture"] == {"status": "submitted", "episode_id": "episode-1", "operation_id": "operation-1"}
+
+
+def test_agent_run_succeeds_when_automatic_memory_capture_is_unavailable(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+
+    async def memory(*args, **kwargs):
+        raise HTTPException(503, "memory service unavailable")
+
+    async def model(messages, tools, profile):
+        return {"content": "The answer is 42."}
+
+    monkeypatch.setattr(runtime, "_memory_call", memory)
+    monkeypatch.setattr(runtime, "request_model", model)
+    with TestClient(app) as client:
+        headers = _auth_headers()
+        agent_id = _create_agent(client, "Memory enabled agent", "Answer clearly.", ["search_memory"], memory_enabled=True)
+        client.post(f"/api/v1/agents/{agent_id}/activate", headers=headers)
+        response = client.post(f"/api/v1/agents/{agent_id}/runs", headers=headers, json={"message": "What is the answer?"})
+
+    assert response.status_code == 201
+    assert response.json()["output"] == "The answer is 42."
+    assert response.json()["memory_capture"]["status"] == "failed"
+
+
+def test_search_tool_alone_does_not_automatically_capture_without_memory_opt_in(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    calls = []
+
+    async def memory(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"results": []}
+
+    responses = iter([
+        {"tool_calls": [{"id": "disabled-memory", "function": {"name": "search_memory", "arguments": '{"query":"test"}'}}]},
+        {"content": "Ready."},
+    ])
+
+    async def model(messages, tools, profile):
+        return next(responses)
+
+    monkeypatch.setattr(runtime, "_memory_call", memory)
+    monkeypatch.setattr(runtime, "request_model", model)
+    with TestClient(app) as client:
+        headers = _auth_headers()
+        agent_id = _create_agent(client, "Search-only agent", "Answer clearly.", ["search_memory"])
+        client.post(f"/api/v1/agents/{agent_id}/activate", headers=headers)
+        response = client.post(f"/api/v1/agents/{agent_id}/runs", headers=headers, json={"message": "Hello"})
+
+    assert response.status_code == 403
+    assert calls == []
 
 
 def test_unselected_tool_cannot_be_called(monkeypatch, tmp_path):
