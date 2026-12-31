@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="520" viewBox="0 0 1240 520" role="img" aria-labelledby="title desc">
+<title id="title">Agent Platform API architecture overview</title><desc id="desc">The customer-facing control plane for Northstar AI agents and workflows.</desc>
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#30272b"/><stop offset="1" stop-color="#171b25"/></linearGradient><linearGradient id="mark" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#f1a06c"/><stop offset="1" stop-color="#bd593a"/></linearGradient><marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8" fill="none" stroke="#e9a477" stroke-width="1.7"/></marker><style>.brand{font:700 20px Inter,Arial,sans-serif;fill:#fff4e7;letter-spacing:-.5px}.eyebrow{font:700 12px Inter,Arial,sans-serif;fill:#e4a077;letter-spacing:2.4px}.title{font:700 38px Inter,Arial,sans-serif;fill:#fff4e7;letter-spacing:-1.2px}.sub{font:400 17px Inter,Arial,sans-serif;fill:#d4c3b8}.num{font:700 13px Inter,Arial,sans-serif;fill:#9e4c32}.label{font:700 20px Inter,Arial,sans-serif;fill:#302b2a}.detail{font:400 14px Inter,Arial,sans-serif;fill:#786b60}</style></defs>
+<rect width="1240" height="520" rx="28" fill="url(#bg)"/><circle cx="1110" cy="65" r="190" fill="#d9784c" opacity=".07"/><circle cx="75" cy="485" r="200" fill="#d9784c" opacity=".05"/>
+<rect x="52" y="42" width="36" height="36" rx="11" fill="url(#mark)"/><path d="M70 49c1 6 2.5 8.5 7.5 11.3-5 2.8-6.5 5.3-7.5 11.3-1-6-2.5-8.5-7.5-11.3C67.5 57.5 69 55 70 49Z" fill="none" stroke="#fffaf5" stroke-width="2"/><text x="101" y="66" class="brand">northstar STUDIO</text>
+<text x="54" y="126" class="eyebrow">SERVICE OVERVIEW</text><text x="54" y="177" class="title">Agent Platform API</text><text x="54" y="211" class="sub">Identity · orchestration · tenant boundaries</text>
+<path d="M 302 354 H 340" stroke="#e9a477" stroke-width="3" stroke-linecap="round" marker-end="url(#arrow)"/><path d="M 600 354 H 638" stroke="#e9a477" stroke-width="3" stroke-linecap="round" marker-end="url(#arrow)"/><path d="M 898 354 H 936" stroke="#e9a477" stroke-width="3" stroke-linecap="round" marker-end="url(#arrow)"/><g transform="translate(54 260)">
+  <rect width="238" height="188" rx="20" fill="#fff8ed" stroke="#e7c7a9" stroke-width="2"/>
+  <rect x="20" y="20" width="42" height="42" rx="13" fill="#f4d9c1"/>
+  <text x="41" y="48" text-anchor="middle" class="num">01</text>
+  <text x="20" y="99" class="label">Console</text>
+  <text x="20" y="132" class="detail">Browser UI</text>
+</g><g transform="translate(352 260)">
+  <rect width="238" height="188" rx="20" fill="#fff8ed" stroke="#e7c7a9" stroke-width="2"/>
+  <rect x="20" y="20" width="42" height="42" rx="13" fill="#f4d9c1"/>
+  <text x="41" y="48" text-anchor="middle" class="num">02</text>
+  <text x="20" y="99" class="label">Signed API</text>
+  <text x="20" y="132" class="detail">Sessions + tenant</text>
+</g><g transform="translate(650 260)">
+  <rect width="238" height="188" rx="20" fill="#fff8ed" stroke="#e7c7a9" stroke-width="2"/>
+  <rect x="20" y="20" width="42" height="42" rx="13" fill="#f4d9c1"/>
+  <text x="41" y="48" text-anchor="middle" class="num">03</text>
+  <text x="20" y="99" class="label">Private services</text>
+  <text x="20" y="132" class="detail">Workflows · memory</text>
+</g><g transform="translate(948 260)">
+  <rect width="238" height="188" rx="20" fill="#fff8ed" stroke="#e7c7a9" stroke-width="2"/>
+  <rect x="20" y="20" width="42" height="42" rx="13" fill="#f4d9c1"/>
+  <text x="41" y="48" text-anchor="middle" class="num">04</text>
+  <text x="20" y="99" class="label">Models + tools</text>
+  <text x="20" y="132" class="detail">Providers · tools</text>
+</g>
+<text x="54" y="484" class="sub" style="font-size:13px">Northstar Studio · agent-platform</text>
+</svg>

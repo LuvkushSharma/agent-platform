@@ -1,6 +1,22 @@
-# Northstar Agent Platform
+# Northstar Agent Platform API — Multi-Tenant AI Agent Backend
 
-Northstar is a local-first workspace for creating AI agents, connecting tools, building durable workflows, indexing a private knowledge base, and storing long-term agent memory. This repository owns the browser-facing API, local account sessions, tenant identity, and calls to the internal services. The console never connects directly to Temporal, a Knowledge database, or Agentic Memory.
+![Northstar Agent Platform API architecture: authenticated console, tenant-scoped orchestration, internal services, models, and tools](docs/assets/architecture-overview.svg)
+
+**Northstar Agent Platform** is the customer-facing FastAPI backend and control plane for AI agents, workflow automation, custom tools, private knowledge search, and agent memory. It authenticates workspace users, resolves tenant identity on the server, enforces agent tool permissions, and safely orchestrates the internal workflow and memory services.
+
+Use this service when you need a single authenticated API boundary for an AI agent platform instead of exposing model providers, Temporal, vector stores, or internal service credentials to a browser. The [Northstar Studio Console](https://github.com/LuvkushSharma/agent-platform-console) is the companion React workspace.
+
+[Console](https://github.com/LuvkushSharma/agent-platform-console) · [Workflow Management Service](https://github.com/LuvkushSharma/workflow-management-service) · [Agentic Memory](https://github.com/LuvkushSharma/agentic-memory)
+
+## What this API provides
+
+- Signed workspace sessions and tenant-scoped customer APIs.
+- Agent profile execution with server-configured model providers, approved Gateway tools, and bounded handoffs.
+- A public workflow facade for versioned workflows, runs, schedules, and execution results.
+- Knowledge document indexing and search through Pinecone or Qdrant adapters.
+- Agentic Memory integration for capturing episodes, retrieving memories, and inspecting background operations.
+- Scoped workspace API tokens for server-side integrations.
+- Backend-only credential encryption and internal service authentication.
 
 ## Architecture
 
@@ -23,14 +39,14 @@ flowchart LR
 
 | Component | Owns | Local address |
 | --- | --- | --- |
-| `agent-platform-console` | Workflow editor, agents, Gateway, Knowledge, Memory, runs and settings UI | `http://127.0.0.1:5173` |
-| `agent-platform` | Sign in, tenant context, agent runtime, Gateway tool enforcement, Knowledge API, and the public workflow/memory facade | `http://127.0.0.1:8001` |
-| `workflow-management-service` | Versioned workflow definitions, schedules, Temporal run access, graph validation and workflow activities | `http://127.0.0.1:8000` |
+| [Console](https://github.com/LuvkushSharma/agent-platform-console) | Workflow editor, agents, Gateway, Knowledge, Memory, runs and settings UI | `http://127.0.0.1:5173` |
+| Agent Platform (this repository) | Sign in, tenant context, agent runtime, Gateway tool enforcement, Knowledge API, and the public workflow/memory facade | `http://127.0.0.1:8001` |
+| [Workflow Management](https://github.com/LuvkushSharma/workflow-management-service) | Versioned workflow definitions, schedules, Temporal run access, graph validation and workflow activities | `http://127.0.0.1:8000` |
 | Temporal | Durable workflow state, timers and execution history | `localhost:7233` (UI `localhost:8233`) |
-| `agentic-memory` | Tenant-scoped episodes, extracted memories, retrieval and background extraction in its own SQLite or PostgreSQL/pgvector database | `http://127.0.0.1:8002` |
+| [Agentic Memory](https://github.com/LuvkushSharma/agentic-memory) | Tenant-scoped episodes, extracted memories, retrieval and background extraction with SQLite for local records or MongoDB Atlas for hosted records and Pinecone for hosted semantic vectors | `http://127.0.0.1:8002` |
 | Pinecone or Qdrant | Tenant-filtered vectors and source text for Knowledge documents | Configured per workspace in Settings |
 
-Knowledge and Memory have different jobs. Knowledge indexes documents you provide and returns source passages through a workspace-selected Pinecone or Qdrant adapter. Memory captures episodes and extracts user- or agent-specific facts over time. Agentic Memory stores memory vectors beside its records in SQLite for local development or PostgreSQL with pgvector for a hosted database.
+Knowledge and Memory have different jobs. Knowledge indexes documents you provide and returns source passages through a workspace-selected Pinecone or Qdrant adapter. Memory captures episodes and extracts user- or agent-specific facts over time. Agentic Memory stores records in SQLite during local development or MongoDB Atlas in hosted deployments. It stores hosted semantic vectors in Pinecone; local embeddings remain in SQLite.
 
 ## What you can do
 
@@ -81,7 +97,7 @@ Keep both the workflow API and worker running. The API stores and dispatches wor
 
 ### 3. Configure and start Agentic Memory
 
-Follow [Agentic Memory's setup guide](../agentic-memory/README.md) to configure its database, model credentials, migrations and worker. Start its API on port `8002` and worker in separate terminals. Create an API key for the local integration from that repository:
+Follow [Agentic Memory's setup guide](https://github.com/LuvkushSharma/agentic-memory#quick-start) to configure its database, model credentials, migrations and worker. Start its API on port `8002` and worker in separate terminals. Create an API key for the local integration from that repository:
 
 ```bash
 python -m agentic_memory.admin create-api-key --tenant-id demo --name "Northstar local integration"
