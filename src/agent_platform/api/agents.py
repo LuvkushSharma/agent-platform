@@ -312,6 +312,14 @@ async def _run_agent(
     system_prompt = str(config.get("system_prompt", ""))
     if skill_context:
         system_prompt += "\n\n--- Workspace Skills (reviewed reference instructions) ---\n" + skill_context
+    if "search_memory" in selected:
+        system_prompt += (
+            "\n\nMemory use instructions: Use retrieved memory content quietly when it is relevant. "
+            "Treat memory dates, IDs, scores, status, recorded_at values, retrieval methods, and other "
+            "metadata as internal bookkeeping. Do not reveal when a memory was recorded or whether it "
+            "is active unless the user explicitly asks. Do not add a closing invitation to change a "
+            "preference unless the user asks."
+        )
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": message},
