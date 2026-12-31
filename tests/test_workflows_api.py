@@ -114,3 +114,23 @@ def test_new_version_request_is_scoped_and_forwarded(monkeypatch):
     assert response.status_code == 201
     assert observed[0].url.path == "/internal/v1/workflows/wf-1/versions"
     assert observed[0].headers["x-tenant-id"] == "tenant-a"
+
+
+def test_workflow_delete_is_forwarded_and_tenant_scoped(monkeypatch):
+    _configure_session(monkeypatch)
+    monkeypatch.setattr(settings, "platform_demo_tenant_id", "tenant-a")
+    monkeypatch.setattr(settings, "workflow_management_service_token", type(settings.workflow_management_service_token)("test-internal-service-token-is-at-least-32-chars"))
+    observed = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        observed.append(request)
+        return httpx.Response(204)
+
+    with TestClient(app) as client:
+        app.state.workflow_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        response = client.delete("/api/v1/workflows/wf-1", headers=_auth_headers())
+        client.portal.call(app.state.workflow_client.aclose)
+    assert response.status_code == 204
+    assert observed[0].method == "DELETE"
+    assert observed[0].url.path == "/internal/v1/workflows/wf-1"
+    assert observed[0].headers["x-tenant-id"] == "tenant-a"

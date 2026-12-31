@@ -142,6 +142,7 @@ class Document(BaseModel):
 
 class Search(BaseModel):
     query: str = Field(min_length=1, max_length=4000)
+    top_k: int = Field(default=5, ge=1, le=20)
 
 async def vectors(texts):
     if not settings.embedding_api_key.get_secret_value() or not settings.embedding_model:
@@ -219,7 +220,7 @@ async def delete_document(resource_id: str, tenant: str = Depends(require_demo_t
 @router.post('/knowledge/search')
 async def search(body: Search, tenant: str = Depends(require_demo_tenant)):
     try:
-        return await _knowledge_query(tenant, body.query)
+        return await _knowledge_query(tenant, body.query, body.top_k)
     except (httpx.HTTPError, ValueError, KeyError) as exc: raise HTTPException(502, 'Knowledge search failed. Check the Knowledge database and embedding provider.') from exc
 
 
@@ -227,7 +228,8 @@ async def _knowledge_query(tenant: str, query_text: str, limit: int = 5):
     config = _configured_vector_store(tenant)
     model = vector_store.embedding_model_for(config, settings.embedding_model) or ''
     query_vector = None if vector_store.uses_integrated_embeddings(config) else (await vectors([query_text]))[0]
-    return await vector_store.query(config, tenant=tenant, model=model, vector=query_vector, query_text=query_text, limit=limit)
+    hits = await vector_store.query(config, tenant=tenant, model=model, vector=query_vector, query_text=query_text, limit=limit)
+    return sorted(hits, key=lambda hit: float(hit.get('score', 0) or 0), reverse=True)[:limit]
 
 
 @router.post('/knowledge/reindex')

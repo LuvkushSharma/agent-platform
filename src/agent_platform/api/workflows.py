@@ -1,7 +1,7 @@
 """Tenant-scoped facade over the internal workflow management API."""
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Any, Literal
 
@@ -97,6 +97,16 @@ async def get_workflow(
     tenant_id: str = Depends(require_demo_tenant),
 ):
     return await _forward(request, "GET", f"/internal/v1/workflows/{workflow_id}", tenant_id)
+
+
+@router.delete("/{workflow_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_workflow(
+    workflow_id: str,
+    request: Request,
+    tenant_id: str = Depends(require_demo_tenant),
+) -> Response:
+    await _forward(request, "DELETE", f"/internal/v1/workflows/{workflow_id}", tenant_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/{workflow_id}/versions", status_code=201)

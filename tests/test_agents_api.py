@@ -39,6 +39,51 @@ def _create_agent(client: TestClient, name: str, prompt: str, tools=None, memory
     return response.json()["id"]
 
 
+def test_knowledge_search_accepts_bounded_top_k(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path)
+    observed = []
+
+    async def query(tenant, query_text, limit=5):
+        observed.append((tenant, query_text, limit))
+        return [
+            {"score": 0.41, "payload": {"text": "lower match"}},
+            {"score": 0.92, "payload": {"text": "best match"}},
+        ][:limit]
+
+    monkeypatch.setattr(knowledge, "_knowledge_query", query)
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/knowledge/search",
+            headers=_auth_headers(),
+            json={"query": "founding date", "top_k": 2},
+        )
+        invalid = client.post(
+            "/api/v1/knowledge/search",
+            headers=_auth_headers(),
+            json={"query": "founding date", "top_k": 21},
+        )
+
+    assert response.status_code == 200
+    assert observed == [("tenant-a", "founding date", 2)]
+    assert invalid.status_code == 422
+
+
+def test_knowledge_query_orders_passages_by_similarity(monkeypatch):
+    monkeypatch.setattr(knowledge.vector_store, "get_config", lambda tenant: {"provider": "pinecone"})
+    monkeypatch.setattr(knowledge.vector_store, "embedding_model_for", lambda config, fallback: "model")
+    monkeypatch.setattr(knowledge.vector_store, "uses_integrated_embeddings", lambda config: True)
+
+    async def query(config, **kwargs):
+        return [
+            {"score": 0.4, "payload": {"text": "lower match"}},
+            {"score": 0.9, "payload": {"text": "best match"}},
+        ]
+
+    monkeypatch.setattr(knowledge.vector_store, "query", query)
+    results = asyncio.run(knowledge._knowledge_query("tenant-a", "founding date", 1))
+    assert [item["payload"]["text"] for item in results] == ["best match"]
+
+
 def test_active_agent_can_delegate_to_active_specialist_and_saves_trace(monkeypatch, tmp_path):
     _configure(monkeypatch, tmp_path)
     with TestClient(app) as client:
