@@ -19,6 +19,7 @@ CATALOG = [
     {'id': 'transform', 'name': 'Set fields', 'available': True},
     {'id': 'condition', 'name': 'AND / OR condition', 'available': True},
     {'id': 'agent', 'name': 'Run an agent', 'available': True, 'reason': 'Calls an active agent profile through the platform API'},
+    {'id': 'knowledge_search', 'name': 'Search knowledge base', 'available': True, 'reason': 'Retrieves relevant passages from this workspace’s indexed documents'},
     {'id': 'end', 'name': 'Finish', 'available': True},
     {'id': 'custom_code', 'name': 'Python / Node code', 'available': True, 'reason': 'Runs in the trusted local workflow worker with a time and output limit'},
     {'id': 'llm', 'name': 'AI model', 'available': True, 'reason': 'Uses the workspace model credentials configured on the platform server'},

@@ -36,6 +36,11 @@ class WorkflowModelRequest(BaseModel):
     message: str = Field(min_length=1, max_length=20_000)
 
 
+class WorkflowKnowledgeRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=4_000)
+    limit: int = Field(default=5, ge=1, le=20)
+
+
 def database() -> PlatformRepository:
     """Compatibility factory; handlers depend on the platform repository port."""
     return platform_repository()
@@ -429,6 +434,18 @@ async def run_model_from_workflow(
     except httpx.HTTPError as exc:
         raise HTTPException(502, "Workflow model request failed; check provider configuration") from exc
     return {"tenant_id": tenant, "output": str(result.get("content") or "")}
+
+
+@router.post("/internal/knowledge/search", include_in_schema=False)
+async def search_knowledge_from_workflow(
+    request: WorkflowKnowledgeRequest,
+    tenant: str = Depends(require_workflow_service_tenant),
+) -> list[dict[str, Any]]:
+    """Search the tenant's indexed documents from a workflow activity."""
+    try:
+        return await _knowledge_query(tenant, request.query, request.limit)
+    except (httpx.HTTPError, ValueError, KeyError) as exc:
+        raise HTTPException(502, "Workflow knowledge search failed; check the Knowledge database and embedding provider") from exc
 
 
 @router.get("/{agent_id}/runs")
