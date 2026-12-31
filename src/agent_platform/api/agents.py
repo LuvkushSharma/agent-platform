@@ -192,6 +192,7 @@ async def _dispatch_tool(
             "scope": {key: value for key, value in {
                 "user_id": request.user_id,
                 "agent_id": profile["id"],
+                "session_id": request.session_id,
             }.items() if value},
             "mode": arguments.get("mode", "hybrid"),
             "limit": min(max(int(arguments.get("limit", 5)), 1), 10),

@@ -391,7 +391,7 @@ def test_memory_tool_is_allowlisted_scoped_and_traced(monkeypatch, tmp_path):
     search_call = next(call for call in calls if call[1] == "/v1/memories/search")
     capture_call = next(call for call in calls if call[1] == "/v1/episodes")
     assert search_call[2] == "tenant-a"
-    assert search_call[3]["scope"] == {"user_id": "user-7", "agent_id": agent_id}
+    assert search_call[3]["scope"] == {"user_id": "user-7", "agent_id": agent_id, "session_id": "session-3"}
     assert response.json()["trace"][0]["tool_calls"][0]["output"]["results"][0]["content"] == "Prefers concise answers."
     assert capture_call[2] == "tenant-a"
     assert capture_call[3]["scope"] == {"user_id": "user-7", "agent_id": agent_id, "session_id": "session-3"}
