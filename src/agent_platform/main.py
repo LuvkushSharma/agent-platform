@@ -11,6 +11,7 @@ from agent_platform.api.workflows import router as workflows_router
 from agent_platform.api.auth import router as auth_router
 from agent_platform.api.agents import router as agents_router
 from agent_platform.api.gateway import router as gateway_router
+from agent_platform.api.developer import router as developer_router
 from agent_platform.api.auth_limits import auth_request_limited
 from agent_platform.accounts import account_repository
 from agent_platform.config import settings
@@ -96,6 +97,7 @@ app.include_router(workflows_router)
 app.include_router(auth_router)
 app.include_router(agents_router)
 app.include_router(gateway_router)
+app.include_router(developer_router)
 
 
 @app.get("/health", tags=["operations"])

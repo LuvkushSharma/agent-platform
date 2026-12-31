@@ -22,6 +22,7 @@ class PlatformRepository(Protocol):
     def check_connection(self) -> None: ...
     def list_resources(self, tenant: str, kind: str, *, newest_first: bool = True) -> list[dict[str, Any]]: ...
     def get_resource(self, tenant: str, kind: str, resource_id: str) -> dict[str, Any] | None: ...
+    def get_resource_any_tenant(self, kind: str, resource_id: str) -> dict[str, Any] | None: ...
     def create_resource(self, tenant: str, kind: str, resource: dict[str, Any]) -> None: ...
     def update_resource(self, tenant: str, kind: str, resource_id: str, resource: dict[str, Any]) -> bool: ...
     def delete_resource(self, tenant: str, kind: str, resource_id: str) -> bool: ...
@@ -63,6 +64,11 @@ class SQLitePlatformRepository:
         with self._connect() as db:
             row = db.execute("SELECT body FROM resources WHERE tenant=? AND kind=? AND id=?", (tenant, kind, resource_id)).fetchone()
         return self._decode(row["body"]) if row else None
+
+    def get_resource_any_tenant(self, kind: str, resource_id: str) -> dict[str, Any] | None:
+        with self._connect() as db:
+            row = db.execute("SELECT body, tenant FROM resources WHERE kind=? AND id=?", (kind, resource_id)).fetchone()
+        return {**self._decode(row["body"]), "tenant_id": row["tenant"]} if row else None
 
     def create_resource(self, tenant: str, kind: str, resource: dict[str, Any]) -> None:
         with self._connect() as db:
@@ -136,6 +142,10 @@ class MongoPlatformRepository:
     def get_resource(self, tenant: str, kind: str, resource_id: str) -> dict[str, Any] | None:
         doc = self.resources.find_one({"tenant": tenant, "kind": kind, "id": resource_id}, {"_id": 0, "body": 1})
         return doc["body"] if doc else None
+
+    def get_resource_any_tenant(self, kind: str, resource_id: str) -> dict[str, Any] | None:
+        doc = self.resources.find_one({"kind": kind, "id": resource_id}, {"_id": 0, "body": 1, "tenant": 1})
+        return {**doc["body"], "tenant_id": doc["tenant"]} if doc else None
 
     def create_resource(self, tenant: str, kind: str, resource: dict[str, Any]) -> None:
         self.resources.insert_one({"id": resource["id"], "tenant": tenant, "kind": kind, "body": resource, "created_at": datetime.now(UTC)})

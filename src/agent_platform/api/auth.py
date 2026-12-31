@@ -9,16 +9,23 @@ import secrets
 import sqlite3
 import time
 import uuid
-from fastapi import APIRouter, Header, HTTPException, status
+from datetime import UTC, datetime
+from fastapi import APIRouter, Header, HTTPException, Request, status
 from pydantic import BaseModel, Field, field_validator
 
 from agent_platform.accounts import AccountConflict, SQLiteAccountRepository, account_repository
 from agent_platform.config import settings
+from agent_platform.persistence import platform_repository
 
 router = APIRouter(prefix="/api/v1/auth", tags=["authentication"])
 _UNAUTHORIZED = HTTPException(
     status_code=status.HTTP_401_UNAUTHORIZED,
     detail="Email or password is incorrect, or the session has expired",
+    headers={"WWW-Authenticate": "Bearer"},
+)
+_INVALID_API_TOKEN = HTTPException(
+    status_code=status.HTTP_401_UNAUTHORIZED,
+    detail="The API token is invalid, revoked, or expired",
     headers={"WWW-Authenticate": "Bearer"},
 )
 
@@ -100,13 +107,13 @@ def verify_session(token: str, now: int | None = None) -> tuple[str, str]:
         payload, provided_signature = token.split(".", 1)
         expected_signature = _b64encode(hmac.new(_signing_key(), payload.encode("ascii"), hashlib.sha256).digest())
         if not secrets.compare_digest(provided_signature, expected_signature):
-            raise _UNAUTHORIZED
+            raise _INVALID_API_TOKEN
         claims = json.loads(_b64decode(payload))
         current = int(time.time()) if now is None else now
         if not isinstance(claims.get("sub"), str) or not isinstance(claims.get("tenant"), str):
-            raise _UNAUTHORIZED
+            raise _INVALID_API_TOKEN
         if not isinstance(claims.get("exp"), int) or claims["exp"] <= current:
-            raise _UNAUTHORIZED
+            raise _INVALID_API_TOKEN
         return claims["sub"], claims["tenant"]
     except HTTPException:
         raise
@@ -186,10 +193,58 @@ def google_login(request: GoogleLoginRequest) -> dict[str, object]:
     return _session(email, tenant_id)
 
 
-def require_demo_tenant(authorization: str | None = Header(default=None)) -> str:
-    """Authenticate a signed user session and return its signed tenant."""
+def _api_token_tenant(token: str) -> tuple[str, set[str]]:
+    try:
+        public_id, secret = token.removeprefix("nsp_").split(".", 1)
+        if not re.fullmatch(r"[a-f0-9]{32}", public_id) or len(secret) < 32:
+            raise _INVALID_API_TOKEN
+        record = platform_repository().get_resource_any_tenant("api_tokens", public_id)
+        if not record or not isinstance(record.get("config"), dict):
+            raise _INVALID_API_TOKEN
+        config = record["config"]
+        if config.get("revoked_at") or not secrets.compare_digest(str(config.get("token_hash", "")), hashlib.sha256(secret.encode()).hexdigest()):
+            raise _INVALID_API_TOKEN
+        expires = datetime.fromisoformat(str(config.get("expires_at", "")))
+        if expires <= datetime.now(UTC):
+            raise _INVALID_API_TOKEN
+        scopes = config.get("scopes", [])
+        if not isinstance(scopes, list) or any(not isinstance(scope, str) for scope in scopes):
+            raise _INVALID_API_TOKEN
+        return str(record["tenant_id"]), set(scopes)
+    except HTTPException:
+        raise
+    except (ValueError, TypeError, KeyError) as exc:
+        raise _INVALID_API_TOKEN from exc
+
+
+def _required_api_scope(method: str, path: str) -> str | None:
+    if path == "/api/v1/workflows": return "workflows:write" if method == "POST" else "workflows:read"
+    if path.startswith("/api/v1/workflows/"):
+        if path.endswith("/runs"): return "workflows:run" if method == "POST" else "workflows:read"
+        if "/runs/" in path: return "workflows:read"
+        return "workflows:write" if method in {"POST", "PUT", "DELETE"} else "workflows:read"
+    if path.startswith("/api/v1/agents/"):
+        if path.endswith("/runs"): return "agents:run" if method == "POST" else "agents:read"
+        if "/runs/" in path: return "agents:read"
+        return "agents:write" if method in {"POST", "PUT", "DELETE"} else "agents:read"
+    if path == "/api/v1/resources/agents": return "agents:read"
+    if path == "/api/v1/knowledge/search": return "knowledge:search"
+    if path.startswith("/api/v1/knowledge/"): return "knowledge:write"
+    if path == "/api/v1/memory/search" or path.startswith("/api/v1/memory/operations") or path.startswith("/api/v1/memory/episodes/"): return "memory:read"
+    if path.startswith("/api/v1/memory/"): return "memory:write"
+    return "__not_exposed__"
+
+
+def require_demo_tenant(request: Request, authorization: str | None = Header(default=None)) -> str:
+    """Authenticate a browser session or scoped, revocable workspace API token."""
     provided = authorization.removeprefix("Bearer ") if authorization and authorization.startswith("Bearer ") else ""
     if provided:
+        if provided.startswith("nsp_"):
+            tenant_id, scopes = _api_token_tenant(provided)
+            required = _required_api_scope(request.method.upper(), request.url.path)
+            if required is None or required not in scopes:
+                raise HTTPException(403, "This API token does not have permission for this operation")
+            return tenant_id
         _email, tenant_id = verify_session(provided)
         return tenant_id
     raise _UNAUTHORIZED
@@ -205,7 +260,7 @@ def require_workflow_service_tenant(
     if len(expected) < 32:
         raise HTTPException(503, "Workflow service authentication needs a 32-character or longer token")
     if not provided or not secrets.compare_digest(provided, expected):
-        raise _UNAUTHORIZED
+        raise _INVALID_API_TOKEN
     if not x_tenant_id or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", x_tenant_id):
         raise HTTPException(400, "A valid X-Tenant-ID header is required")
     return x_tenant_id

@@ -139,6 +139,22 @@ Paste a custom tool API key or bearer credential directly into Gateway. The plat
 
 Email/password accounts and signed sessions are supported with MongoDB persistence in hosted mode. Since email delivery is disabled, there is no email ownership verification or in-app password recovery; a user who forgets their password currently cannot recover it through the app. Before opening registration broadly, add email verification and account recovery through a verified sender, shared rate limiting, managed secret storage, a secure cookie/session strategy or equivalent, backups, and a deployment security review. No system can be guaranteed “hack proof.” Never commit `.env`, paste a provider key into the browser, or save a raw secret in a workflow or tool definition.
 
+## Public integration API
+
+Create a workspace API token under **Settings → API access**. Choose a 30, 60, or 90 day lifetime and only the scopes the integrating application needs. The full `nsp_...` value is shown once; Northstar stores only a SHA-256 hash. Send it as `Authorization: Bearer <token>` over HTTPS. Revoking a token in Settings or reaching its expiry makes subsequent requests fail authentication immediately. Browser session tokens cannot be used to manage API tokens through this API; token management requires a signed Northstar session.
+
+| Scope | Routes available to the token |
+| --- | --- |
+| `workflows:read` | List/read workflows and read workflow runs |
+| `workflows:run` | Start a workflow run |
+| `agents:read` | List agent profiles and read agent runs |
+| `agents:run` | Start an agent run |
+| `knowledge:search` | Search the workspace knowledge base |
+| `memory:read` | Search memory and read episodes/operations |
+| `memory:write` | Capture episodes and create/delete memories |
+
+Use the API reference at `/docs` on the Agent Platform service for request and response schemas. The API token manager is tenant-scoped and secrets are never returned again after creation. Keep tokens in your server-side secret manager, never in browser code or a public repository.
+
 ## Checks
 
 From the relevant repository:
